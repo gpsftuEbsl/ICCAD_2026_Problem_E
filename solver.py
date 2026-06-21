@@ -626,7 +626,49 @@ if __name__ == "__main__":
         print("Usage: python solver.py <input.txt> <output.cfg>")
         sys.exit(1)
         
-    solver = ICCADSolver()
-    solver.parse_input(sys.argv[1])
-    solver.solve()
-    solver.write_output(sys.argv[2])
+    best_cost = float('inf')
+    num_runs = 5  # 預設跑 5 次挑選最佳解
+    
+    for i in range(num_runs):
+        print(f"\n========================================")
+        print(f"=== GLOBAL RUN {i+1}/{num_runs} ===")
+        print(f"========================================")
+        
+        solver = ICCADSolver()
+        solver.parse_input(sys.argv[1])
+        
+        try:
+            solver.solve()
+            
+            # 計算成本: 線長 (WL) + 溢出懲罰 (Outline Penalty)
+            total_wl = 0.0
+            for p in solver.routing_paths:
+                segs = p.route_segments
+                for j in range(0, len(segs)-1, 2):
+                    n1, _ = segs[j]
+                    n2, _ = segs[j+1]
+                    obj1 = solver.blocks.get(n1) or next((c for c in solver.channels if c.name == n1), None)
+                    obj2 = solver.blocks.get(n2) or next((c for c in solver.channels if c.name == n2), None)
+                    if obj1 and obj2:
+                        cx1, cy1 = obj1.x + obj1.width/2, obj1.y + obj1.height/2
+                        cx2, cy2 = obj2.x + obj2.width/2, obj2.y + obj2.height/2
+                        total_wl += abs(cx1 - cx2) + abs(cy1 - cy2)
+            
+            max_x = max([b.x + b.width for b in solver.blocks.values()] + [0])
+            max_y = max([b.y + b.height for b in solver.blocks.values()] + [0])
+            penalty = 0
+            if max_x > solver.outline_width: penalty += (max_x - solver.outline_width) * 1000000
+            if max_y > solver.outline_height: penalty += (max_y - solver.outline_height) * 1000000
+            
+            final_cost = total_wl + penalty
+            print(f"Run {i+1} completed. Final Evaluation Cost: {final_cost}")
+            
+            if final_cost < best_cost:
+                print(f"--> New Best Solution! ({best_cost} -> {final_cost}). Saving to {sys.argv[2]}")
+                best_cost = final_cost
+                solver.write_output(sys.argv[2])
+                
+        except Exception as e:
+            print(f"Run {i+1} failed due to error: {e}")
+            
+    print(f"\n[DONE] Best cost across {num_runs} runs: {best_cost}")
