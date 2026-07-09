@@ -44,7 +44,7 @@ class Block:
                 
             expansion_length = math.ceil((nets / 25.0) * rate / 2.0)
             orig_side = math.sqrt(self.base_area)
-            new_side = orig_side + expansion_length * 2.0
+            new_side = orig_side + expansion_length
             return round(new_side * new_side, 2)
             
         current_routing_area = calc_area(self.ft_nets_count)
@@ -113,6 +113,7 @@ class ICCADSolver:
         self.outline_width = 0.0
         self.outline_height = 0.0
         self.connections = []
+        self.alpha = 0.2  # Default alpha
         
         self.channels = []
         self.routing_paths = []
@@ -197,6 +198,11 @@ class ICCADSolver:
                                 dst = block_names[i]
                                 self.connections.append(Connection(src, dst, nets))
                     idx += 1
+            elif "α" in first_cell or "alpha" in first_cell.lower():
+                val_str = row[1].strip() if len(row) > 1 else ""
+                if val_str:
+                    self.alpha = float(val_str)
+                idx += 1
             else:
                 idx += 1
             
@@ -248,22 +254,36 @@ class ICCADSolver:
             if b.type == 'EDGE' and b.fixed_location:
                 cx, cy = x_coords[name], y_coords[name]
                 tokens = [t.strip() for t in b.fixed_location.split(',')]
-                must_touch_L = all('L' in t for t in tokens)
-                must_touch_B = all('B' in t for t in tokens)
-                must_touch_R = all('R' in t for t in tokens)
-                must_touch_T = all('T' in t for t in tokens)
                 
-                if must_touch_L and abs(cx) > 0.01: 
-                    penalty += abs(cx) * 1000000
-                if must_touch_B and abs(cy) > 0.01: 
-                    penalty += abs(cy) * 1000000
-                if must_touch_R and abs(cx - (self.outline_width - b.width)) > 0.01: 
-                    penalty += abs(cx - (self.outline_width - b.width)) * 1000000
-                if must_touch_T and abs(cy - (self.outline_height - b.height)) > 0.01: 
-                    penalty += abs(cy - (self.outline_height - b.height)) * 1000000
+                min_block_penalty = float('inf')
+                for token in tokens:
+                    token_penalty = 0.0
+                    if token in ['TL', 'TM', 'TR']:
+                        token_penalty += abs(cy - (self.outline_height - b.height))
+                    elif token in ['BL', 'BM', 'BR']:
+                        token_penalty += abs(cy)
+                    elif token in ['LT', 'LM', 'LB']:
+                        token_penalty += abs(cx)
+                    elif token in ['RT', 'RM', 'RB']:
+                        token_penalty += abs(cx - (self.outline_width - b.width))
+                    
+                    if token_penalty < min_block_penalty:
+                        min_block_penalty = token_penalty
+                
+                penalty += min_block_penalty * 1000000
+                
+        # Wirelength estimation using block centers
+        wl_est = 0.0
+        for conn in self.connections:
+            src, dst, nets = conn.src_block, conn.dst_block, conn.net_count
+            scx = x_coords[src] + self.blocks[src].width / 2.0
+            scy = y_coords[src] + self.blocks[src].height / 2.0
+            dcx = x_coords[dst] + self.blocks[dst].width / 2.0
+            dcy = y_coords[dst] + self.blocks[dst].height / 2.0
+            wl_est += (abs(scx - dcx) + abs(scy - dcy)) * nets
                 
         area = max_x * max_y
-        return area + penalty, x_coords, y_coords
+        return area + self.alpha * wl_est + penalty, x_coords, y_coords
         
     def floorplanning_sa(self, init_pos=None, init_neg=None, warm_start=False):
         print("[Module A] Starting Simulated Annealing for Floorplanning...")
@@ -450,12 +470,12 @@ class ICCADSolver:
             
             # A* Search
             queue = []
-            heapq.heappush(queue, (0.0, src, [src]))
+            heapq.heappush(queue, (0.0, 0.0, src, [src]))
             visited = set()
             found_path = []
             
             while queue:
-                cost, current, path = heapq.heappop(queue)
+                f, g, current, path = heapq.heappop(queue)
                 if current == dst:
                     found_path = path
                     break
@@ -476,7 +496,7 @@ class ICCADSolver:
                         cx1, cy1 = curr_obj.x + curr_obj.width/2, curr_obj.y + curr_obj.height/2
                         cx2, cy2 = dst_obj.x + dst_obj.width/2, dst_obj.y + dst_obj.height/2
                         dist = abs(cx1 - cx2) + abs(cy1 - cy2)
-                        step_cost = dist # Arrived
+                        step_cost = dist * self.alpha # Arrived
                     elif isinstance(n_obj, Block):
                         if n_obj.type in ['MACRO', 'EDGE']:
                             continue # INF cost, skip
@@ -486,20 +506,26 @@ class ICCADSolver:
                             cx1, cy1 = curr_obj.x + curr_obj.width/2, curr_obj.y + curr_obj.height/2
                             cx2, cy2 = n_obj.x + n_obj.width/2, n_obj.y + n_obj.height/2
                             dist = abs(cx1 - cx2) + abs(cy1 - cy2)
-                            step_cost = area_penalty + dist
+                            step_cost = area_penalty + dist * self.alpha
                     elif isinstance(n_obj, Channel):
                         curr_obj = self.graph.nodes[current]
                         cx1, cy1 = curr_obj.x + curr_obj.width/2, curr_obj.y + curr_obj.height/2
                         cx2, cy2 = n_obj.x + n_obj.width/2, n_obj.y + n_obj.height/2
                         dist = abs(cx1 - cx2) + abs(cy1 - cy2)
                         dir_char = 'V' if edge_type == 'H_EDGE' else 'H'
-                        step_cost = dist + n_obj.get_routing_penalty(nets, dir_char)
+                        step_cost = dist * self.alpha + n_obj.get_routing_penalty(nets, dir_char)
                         
                     # HPWL Heuristic
-                    src_obj, dst_obj = self.graph.nodes[current], self.graph.nodes[dst]
-                    h = abs(src_obj.x - dst_obj.x) + abs(src_obj.y - dst_obj.y)
+                    dst_obj = self.graph.nodes[dst]
+                    n_cx = n_obj.x + n_obj.width/2.0
+                    n_cy = n_obj.y + n_obj.height/2.0
+                    dst_cx = dst_obj.x + dst_obj.width/2.0
+                    dst_cy = dst_obj.y + dst_obj.height/2.0
+                    h = (abs(n_cx - dst_cx) + abs(n_cy - dst_cy)) * self.alpha
                     
-                    heapq.heappush(queue, (cost + step_cost + h*0.01, neighbor, path + [neighbor]))
+                    g_new = g + step_cost
+                    f_new = g_new + h
+                    heapq.heappush(queue, (f_new, g_new, neighbor, path + [neighbor]))
             
             if found_path:
                 def get_edge_idx(u_name, v_name):
@@ -524,13 +550,33 @@ class ICCADSolver:
                 self.routing_paths.append(Path(nets, segments))
                 
                 # Update traffic for next iterations
-                for i in range(len(found_path)):
-                    node = found_path[i]
+                for node in found_path:
                     n_obj = self.graph.nodes[node]
                     if isinstance(n_obj, Block) and node != src and node != dst:
                         n_obj.ft_nets_count += nets
-                    elif isinstance(n_obj, Channel):
-                        n_obj.horizontal_nets_count += nets
+                        
+                for idx in range(len(found_path) - 1):
+                    u = found_path[idx]
+                    v = found_path[idx+1]
+                    edge_type = None
+                    for neighbor, etype in self.graph.edges[u]:
+                        if neighbor == v:
+                            edge_type = etype
+                            break
+                    if edge_type == 'H_EDGE':
+                        u_obj = self.graph.nodes[u]
+                        v_obj = self.graph.nodes[v]
+                        if isinstance(u_obj, Channel):
+                            u_obj.vertical_nets_count += nets
+                        if isinstance(v_obj, Channel):
+                            v_obj.vertical_nets_count += nets
+                    elif edge_type == 'V_EDGE':
+                        u_obj = self.graph.nodes[u]
+                        v_obj = self.graph.nodes[v]
+                        if isinstance(u_obj, Channel):
+                            u_obj.horizontal_nets_count += nets
+                        if isinstance(v_obj, Channel):
+                            v_obj.horizontal_nets_count += nets
             else:
                 print(f"Warning: Route failed for {src} to {dst}")
 
@@ -564,7 +610,7 @@ class ICCADSolver:
                     # Calculate new area mathematically based on spec
                     expansion_length = math.ceil((nets / 25.0) * rate / 2.0)
                     orig_side = math.sqrt(b.base_area)
-                    new_side = orig_side + expansion_length * 2.0
+                    new_side = orig_side + expansion_length
                     new_area = round(new_side * new_side, 2)
                     
                     # Apply area while preserving SA aspect ratio!
@@ -621,6 +667,17 @@ class ICCADSolver:
                 f.write(f"{path_str}\n")
             f.write("END\n")
 
+def get_guiding_point(n1, n2, blocks, channels):
+    obj1 = blocks.get(n1) or next((c for c in channels if c.name == n1), None)
+    obj2 = blocks.get(n2) or next((c for c in channels if c.name == n2), None)
+    if not obj1 or not obj2:
+        return (0.0, 0.0)
+    x_start = max(obj1.x, obj2.x)
+    y_start = max(obj1.y, obj2.y)
+    x_end = min(obj1.x + obj1.width, obj2.x + obj2.width)
+    y_end = min(obj1.y + obj1.height, obj2.y + obj2.height)
+    return (x_start + x_end) / 2.0, (y_start + y_end) / 2.0
+
 if __name__ == "__main__":
     if len(sys.argv) < 3:
         print("Usage: python solver.py <input.txt> <output.cfg>")
@@ -644,15 +701,20 @@ if __name__ == "__main__":
             total_wl = 0.0
             for p in solver.routing_paths:
                 segs = p.route_segments
+                if len(segs) < 2:
+                    continue
+                guiding_points = []
                 for j in range(0, len(segs)-1, 2):
                     n1, _ = segs[j]
                     n2, _ = segs[j+1]
-                    obj1 = solver.blocks.get(n1) or next((c for c in solver.channels if c.name == n1), None)
-                    obj2 = solver.blocks.get(n2) or next((c for c in solver.channels if c.name == n2), None)
-                    if obj1 and obj2:
-                        cx1, cy1 = obj1.x + obj1.width/2, obj1.y + obj1.height/2
-                        cx2, cy2 = obj2.x + obj2.width/2, obj2.y + obj2.height/2
-                        total_wl += abs(cx1 - cx2) + abs(cy1 - cy2)
+                    gp = get_guiding_point(n1, n2, solver.blocks, solver.channels)
+                    guiding_points.append(gp)
+                path_wl = 0.0
+                for j in range(len(guiding_points)-1):
+                    x1, y1 = guiding_points[j]
+                    x2, y2 = guiding_points[j+1]
+                    path_wl += abs(x1 - x2) + abs(y1 - y2)
+                total_wl += path_wl
             
             max_x = max([b.x + b.width for b in solver.blocks.values()] + [0])
             max_y = max([b.y + b.height for b in solver.blocks.values()] + [0])
@@ -660,8 +722,9 @@ if __name__ == "__main__":
             if max_x > solver.outline_width: penalty += (max_x - solver.outline_width) * 1000000
             if max_y > solver.outline_height: penalty += (max_y - solver.outline_height) * 1000000
             
-            final_cost = total_wl + penalty
-            print(f"Run {i+1} completed. Final Evaluation Cost: {final_cost}")
+            outline_area = solver.outline_width * solver.outline_height
+            final_cost = outline_area + solver.alpha * total_wl + penalty
+            print(f"Run {i+1} completed. Area: {outline_area:.2f}, WL: {total_wl:.2f}, Alpha: {solver.alpha:.2f}, Penalty: {penalty:.2f}, Final Evaluation Cost: {final_cost:.2f}")
             
             if final_cost < best_cost:
                 print(f"--> New Best Solution! ({best_cost} -> {final_cost}). Saving to {sys.argv[2]}")
@@ -670,5 +733,7 @@ if __name__ == "__main__":
                 
         except Exception as e:
             print(f"Run {i+1} failed due to error: {e}")
+            import traceback
+            traceback.print_exc()
             
     print(f"\n[DONE] Best cost across {num_runs} runs: {best_cost}")
