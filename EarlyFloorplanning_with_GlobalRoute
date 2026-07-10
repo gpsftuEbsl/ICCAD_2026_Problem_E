@@ -1,2 +1,21 @@
 #!/bin/bash
-python3 solver.py $1
+
+# 取得腳本所在的絕對路徑，避免相對路徑執行時找不到 solver.py
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# 抓取指令中的「最後一個參數」當作輸入檔名
+for last_arg in "$@"; do :; done
+INPUT="$last_arg"
+
+# 檢查是否有輸入參數
+if [ -z "$INPUT" ]; then
+    echo "Error: No input file provided."
+    exit 1
+fi
+
+# 防呆：將輸入檔名的副檔名 (如 .csv 或 .txt) 拔掉，強制換成 .cfg
+# 例如 "testcase00.csv" 會變成 "testcase00.cfg"
+OUTPUT="${INPUT%.*}.cfg"
+
+# 呼叫你的 Python 程式，將 input 和 output 分別作為第一個和第二個參數傳入
+python3 "$SCRIPT_DIR/solver.py" "$INPUT" "$OUTPUT"
