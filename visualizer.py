@@ -146,11 +146,17 @@ def get_guiding_point(n1, edge1, n2, edge2, blocks, channels):
     
     return (x_start + x_end)/2, (y_start + y_end)/2
 
-def draw_layout(outline_w, outline_h, blocks_dict, channels_dict, paths, overlaps, save_path=None):
+def draw_layout(outline_w, outline_h, blocks_dict, channels_dict, paths, overlaps, save_path=None, max_w=None, max_h=None):
     fig, ax = plt.subplots(figsize=(16, 12))
     
-    outline_rect = patches.Rectangle((0, 0), outline_w, outline_h, linewidth=2, edgecolor='black', facecolor='none', linestyle='--')
+    # 實際優化的邊界 (藍色密虛線)
+    outline_rect = patches.Rectangle((0, 0), outline_w, outline_h, linewidth=2.5, edgecolor='blue', facecolor='none', linestyle=':', label='Optimized Bounds')
     ax.add_patch(outline_rect)
+    
+    # 題目規定的最大外圍限制 (紅色粗虛線)
+    if max_w and max_h:
+        max_rect = patches.Rectangle((0, 0), max_w, max_h, linewidth=2.0, edgecolor='red', facecolor='none', linestyle='--', label='Max Outline Limit')
+        ax.add_patch(max_rect)
     
     color_map = {
         'EDGE': 'lightgreen',
@@ -184,9 +190,18 @@ def draw_layout(outline_w, outline_h, blocks_dict, channels_dict, paths, overlap
 
     total_wl = 0.0
     # Draw Paths
-    for p in paths:
+    import matplotlib.cm as cm
+    import numpy as np
+    
+    num_paths = len(paths)
+    # 使用 rainbow 或是 tab20 產生豐富色彩
+    colors = cm.rainbow(np.linspace(0, 1, num_paths)) if num_paths > 0 else []
+    
+    for idx, p in enumerate(paths):
         segs = p['segments']
         if len(segs) < 2: continue
+        
+        color = colors[idx % len(colors)]
         
         # A valid path has pairs of entry/exit. 
         # (Start, exit_edge), (N1, entry_edge), (N1, exit_edge), ..., (End, entry_edge)
@@ -205,16 +220,37 @@ def draw_layout(outline_w, outline_h, blocks_dict, channels_dict, paths, overlap
             total_wl += abs(x1 - x2) + abs(y1 - y2)
             
             # Manhattan L-shape
-            ax.plot([x1, x2], [y1, y1], color='blue', alpha=0.6, linewidth=1.5)
-            ax.plot([x2, x2], [y1, y2], color='blue', alpha=0.6, linewidth=1.5)
+            ax.plot([x1, x2], [y1, y1], color=color, alpha=0.8, linewidth=2.0)
+            ax.plot([x2, x2], [y1, y2], color=color, alpha=0.8, linewidth=2.0)
+            
+        # 繪製起點與終點三角形箭頭（按走線方向指）
+        def get_arrow_marker(p1, p2):
+            dx = p2[0] - p1[0]
+            dy = p2[1] - p1[1]
+            if abs(dx) > abs(dy):
+                return '>' if dx > 0 else '<'
+            else:
+                return '^' if dy > 0 else 'v'
+                
+        if len(guiding_points) >= 2:
+            marker_start = get_arrow_marker(guiding_points[0], guiding_points[1])
+            marker_end = get_arrow_marker(guiding_points[-2], guiding_points[-1])
+            # 起點三角形 (s=80)
+            ax.scatter(guiding_points[0][0], guiding_points[0][1], marker=marker_start, color=color, s=80, edgecolors='black', linewidths=0.5, zorder=6)
+            # 終點三角形 (s=200)
+            ax.scatter(guiding_points[-1][0], guiding_points[-1][1], marker=marker_end, color=color, s=200, edgecolors='black', linewidths=0.8, zorder=6)
+        elif len(guiding_points) == 1:
+            ax.scatter(guiding_points[0][0], guiding_points[0][1], marker='^', color=color, s=200, edgecolors='black', linewidths=0.8, zorder=6)
 
     for ov in overlaps:
         rect = patches.Rectangle((ov['x'], ov['y']), ov['w'], ov['h'], linewidth=2, edgecolor='red', facecolor='red', alpha=0.6, hatch='//')
         ax.add_patch(rect)
         ax.text(ov['x'] + ov['w']/2, ov['y'] + ov['h']/2, "OVERLAP", ha='center', va='center', fontsize=8, color='white', weight='bold', bbox=dict(facecolor='red', alpha=0.7, edgecolor='none', pad=1))
         
-    ax.set_xlim(-outline_w * 0.05, outline_w * 1.05)
-    ax.set_ylim(-outline_h * 0.05, outline_h * 1.05)
+    disp_w = max(max_w or 0.0, outline_w)
+    disp_h = max(max_h or 0.0, outline_h)
+    ax.set_xlim(-disp_w * 0.05, disp_w * 1.05)
+    ax.set_ylim(-disp_h * 0.05, disp_h * 1.05)
     ax.set_aspect('equal')
     
     # Global Stats
@@ -243,7 +279,9 @@ def draw_layout(outline_w, outline_h, blocks_dict, channels_dict, paths, overlap
         patches.Patch(color='lightblue', label='SOFT'),
         patches.Patch(color='whitesmoke', label='CHANNEL'),
         patches.Patch(color='red', label='OVERLAP', hatch='//'),
-        plt.Line2D([0], [0], color='blue', alpha=0.6, lw=1.5, label='Routing Path (Manhattan)')
+        plt.Line2D([0], [0], color='blue', alpha=0.6, lw=1.5, label='Routing Path (Manhattan)'),
+        patches.Patch(edgecolor='red', facecolor='none', linewidth=2.0, linestyle='--', label='Max Outline Limit'),
+        patches.Patch(edgecolor='blue', facecolor='none', linewidth=2.5, linestyle=':', label='Optimized Bounds')
     ]
     ax.legend(handles=handles, loc='upper left', bbox_to_anchor=(1.05, 1))
     
@@ -252,6 +290,20 @@ def draw_layout(outline_w, outline_h, blocks_dict, channels_dict, paths, overlap
         plt.savefig(save_path, dpi=300, bbox_inches='tight')
         print(f"圖表已儲存至: {save_path}")
     plt.show()
+
+def parse_max_outline(csv_path):
+    max_w, max_h = 0.0, 0.0
+    if not os.path.exists(csv_path):
+        return None
+    with open(csv_path, 'r', encoding='utf-8') as f:
+        reader = csv.reader(f)
+        for row in reader:
+            if not row: continue
+            if row[0].strip() == 'MAX' and len(row) >= 3:
+                max_w = float(row[1])
+                max_h = float(row[2])
+                break
+    return max_w, max_h
 
 def main():
     parser = argparse.ArgumentParser(description="Visualize ICCAD Early Floorplanning CFG Output")
@@ -271,11 +323,16 @@ def main():
     csv_path = os.path.join(csv_dir, csv_name)
     
     parse_types_from_csv(csv_path, blocks)
+    
+    max_w, max_h = 0.0, 0.0
+    res = parse_max_outline(csv_path)
+    if res:
+        max_w, max_h = res
         
     overlaps = find_overlaps(list(blocks.values()), list(channels.values()))
         
     save_img_path = os.path.splitext(cfg_path)[0] + "_layout.png"
-    draw_layout(outline_w, outline_h, blocks, channels, paths, overlaps, save_img_path)
+    draw_layout(outline_w, outline_h, blocks, channels, paths, overlaps, save_img_path, max_w, max_h)
 
 if __name__ == "__main__":
     main()

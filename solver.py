@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 import sys
 import os
 import math
@@ -5,6 +6,7 @@ import time
 import random
 import copy
 import heapq
+import multiprocessing
 
 # --- 2. 核心資料結構 (Core Data Structures) ---
 
@@ -117,6 +119,7 @@ class ICCADSolver:
         self.channels = []
         self.routing_paths = []
         self.graph = RoutingGraph()
+        self.alpha = 0.2  # Default weight
         
         self.start_time = time.time()
         self.TIME_LIMIT = 2 * 3600 - 300 # 2小時限制，預留 5 分鐘輸出
@@ -136,7 +139,7 @@ class ICCADSolver:
                 
             first_cell = row[0].strip()
             
-            # Parse Blocks (Assumes block names start with 'BLK')
+            # Parse Blocks
             if first_cell.startswith("BLK"):
                 name = first_cell
                 area = float(row[1])
@@ -145,15 +148,13 @@ class ICCADSolver:
                 aspect_str = row[4].strip()
                 b_type = row[5].strip()
                 location = row[6].strip()
-                # row[7] is PORT EDGE
-                # row[8:] are FT CONVERSION rates
                 ft_rates = [float(r.strip('%'))/100.0 for r in row[8:12] if r.strip()]
                 
                 block = Block(name, area, b_type, ft_rates)
                 
                 if b_type == "SOFT":
                     aspect_range = aspect_str.split(',')
-                    block.aspect_ratio_range = (float(aspect_range[0]), float(aspect_range[1])) if aspect_str else (1.0, 1.0)
+                    block.aspect_ratio_range = (float(aspect_range[0]), float(aspect_range[1])) if aspect_str else (0.5, 2.0)
                     block.width = math.sqrt(area)
                     block.height = math.sqrt(area)
                 elif b_type == "MACRO":
@@ -182,6 +183,10 @@ class ICCADSolver:
                     self.outline_height = float(next_row[1])
                 idx += 1
                 
+            elif "α" in first_cell or "alpha" in first_cell.lower():
+                self.alpha = float(row[1])
+                idx += 1
+                
             elif first_cell == "ON CHIP INTERFACE CONNECTION (1-1) MATRIX":
                 idx += 1
                 header_row = rows[idx]
@@ -199,20 +204,15 @@ class ICCADSolver:
                     idx += 1
             else:
                 idx += 1
-            
-    # --- 模組 A：拓撲佈局與模擬退火 ---
-    def eval_sequence_pair(self, pos_seq, neg_seq):
-        """依據 Sequence Pair 計算 x, y 座標，回傳總面積與邊界懲罰"""
+
+    def eval_sequence_pair(self, pos_seq, neg_seq, padding=0.0):
+        """依據 Sequence Pair 計算 x, y 座標，加入選用邊距"""
         n = len(pos_seq)
         block_names = pos_seq
         
         x_coords = {name: 0.0 for name in block_names}
         y_coords = {name: 0.0 for name in block_names}
         
-        # Absolute Pinning for EDGE blocks
-        # No hardcoded initialization! We rely purely on the V-shaped penalty gradient
-        # to gently guide the blocks to their exact boundary positions without creating cliffs.
-
         neg_idx = {name: i for i, name in enumerate(neg_seq)}
         
         # Horizontal (Left to Right)
@@ -221,7 +221,7 @@ class ICCADSolver:
             for j in range(i+1, n):
                 b_j = pos_seq[j]
                 if neg_idx[b_i] < neg_idx[b_j]: # i 在 j 的左邊
-                    x_coords[b_j] = max(x_coords[b_j], x_coords[b_i] + self.blocks[b_i].width)
+                    x_coords[b_j] = max(x_coords[b_j], x_coords[b_i] + self.blocks[b_i].width + padding)
                     
         # Vertical (Bottom to Top)
         pos_idx_map = {name: i for i, name in enumerate(pos_seq)}
@@ -230,20 +230,20 @@ class ICCADSolver:
             for j in range(i+1, n):
                 b_j = neg_seq[j]
                 if pos_idx_map[b_i] > pos_idx_map[b_j]: 
-                    y_coords[b_j] = max(y_coords[b_j], y_coords[b_i] + self.blocks[b_i].height)
+                    y_coords[b_j] = max(y_coords[b_j], y_coords[b_i] + self.blocks[b_i].height + padding)
                     
         max_x = max([x_coords[b] + self.blocks[b].width for b in block_names])
         max_y = max([y_coords[b] + self.blocks[b].height for b in block_names])
         
         penalty = 0.0
         
-        # Outline Violation Penalty (Must equal EDGE penalty to prevent loopholes)
+        # Outline Violation Penalty
         if max_x > self.outline_width:
             penalty += (max_x - self.outline_width) * 1000000
         if max_y > self.outline_height:
             penalty += (max_y - self.outline_height) * 1000000
             
-        # EDGE block penalty
+        # EDGE block penalty (Guiding gentle force)
         for name, b in self.blocks.items():
             if b.type == 'EDGE' and b.fixed_location:
                 cx, cy = x_coords[name], y_coords[name]
@@ -257,17 +257,95 @@ class ICCADSolver:
                     penalty += abs(cx) * 1000000
                 if must_touch_B and abs(cy) > 0.01: 
                     penalty += abs(cy) * 1000000
-                if must_touch_R and abs(cx - (self.outline_width - b.width)) > 0.01: 
-                    penalty += abs(cx - (self.outline_width - b.width)) * 1000000
-                if must_touch_T and abs(cy - (self.outline_height - b.height)) > 0.01: 
-                    penalty += abs(cy - (self.outline_height - b.height)) * 1000000
+                if must_touch_R and abs(cx - (max_x - b.width)) > 0.01: 
+                    penalty += abs(cx - (max_x - b.width)) * 1000000
+                if must_touch_T and abs(cy - (max_y - b.height)) > 0.01: 
+                    penalty += abs(cy - (max_y - b.height)) * 1000000
                 
         area = max_x * max_y
         return area + penalty, x_coords, y_coords
-        
-    def floorplanning_sa(self, init_pos=None, init_neg=None, warm_start=False):
-        print("[Module A] Starting Simulated Annealing for Floorplanning...")
-        
+
+    def edge_snap(self):
+        """將 Edge 區塊強制移動至最邊緣位置，確保無空隙且合法"""
+        max_x = max([b.x + b.width for b in self.blocks.values()])
+        max_y = max([b.y + b.height for b in self.blocks.values()])
+        for name, b in self.blocks.items():
+            if b.type == 'EDGE' and b.fixed_location:
+                tokens = [t.strip() for t in b.fixed_location.split(',')]
+                must_touch_L = all('L' in t for t in tokens)
+                must_touch_B = all('B' in t for t in tokens)
+                must_touch_R = all('R' in t for t in tokens)
+                must_touch_T = all('T' in t for t in tokens)
+                
+                if must_touch_L:
+                    can_slide = True
+                    for other_name, other in self.blocks.items():
+                        if other_name == name: continue
+                        # Check vertical overlap
+                        if not (other.y + other.height <= b.y + 0.01 or other.y >= b.y + b.height - 0.01):
+                            # Check horizontal overlap with target range [0, b.width]
+                            h_overlap = max(0.0, other.x) < min(b.width, other.x + other.width) - 0.01
+                            if h_overlap:
+                                can_slide = False
+                                break
+                    if can_slide: b.x = 0.0
+                        
+                if must_touch_R:
+                    target_x = max_x - b.width
+                    can_slide = True
+                    for other_name, other in self.blocks.items():
+                        if other_name == name: continue
+                        # Check vertical overlap
+                        if not (other.y + other.height <= b.y + 0.01 or other.y >= b.y + b.height - 0.01):
+                            # Check horizontal overlap with target range [target_x, max_x]
+                            h_overlap = max(target_x, other.x) < min(max_x, other.x + other.width) - 0.01
+                            if h_overlap:
+                                can_slide = False
+                                break
+                    if can_slide: b.x = target_x
+                        
+                if must_touch_B:
+                    can_slide = True
+                    for other_name, other in self.blocks.items():
+                        if other_name == name: continue
+                        # Check horizontal overlap
+                        if not (other.x + other.width <= b.x + 0.01 or other.x >= b.x + b.width - 0.01):
+                            # Check vertical overlap with target range [0, b.height]
+                            v_overlap = max(0.0, other.y) < min(b.height, other.y + other.height) - 0.01
+                            if v_overlap:
+                                can_slide = False
+                                break
+                    if can_slide: b.y = 0.0
+                        
+                if must_touch_T:
+                    target_y = max_y - b.height
+                    can_slide = True
+                    for other_name, other in self.blocks.items():
+                        if other_name == name: continue
+                        # Check horizontal overlap
+                        if not (other.x + other.width <= b.x + 0.01 or other.x >= b.x + b.width - 0.01):
+                            # Check vertical overlap with target range [target_y, max_y]
+                            v_overlap = max(target_y, other.y) < min(max_y, other.y + other.height) - 0.01
+                            if v_overlap:
+                                can_slide = False
+                                break
+                    if can_slide: b.y = target_y
+
+    def get_expanded_area(self, b, nets):
+        if nets == 0: return b.base_area
+        rate = 0.0
+        if nets <= 3000: rate = b.ft_conversion_rates[0]
+        elif nets <= 6000: rate = b.ft_conversion_rates[1]
+        elif nets <= 9000: rate = b.ft_conversion_rates[2]
+        else: rate = b.ft_conversion_rates[3]
+            
+        expansion_length = math.ceil((nets / 25.0) * rate / 2.0)
+        orig_side = math.sqrt(b.base_area)
+        new_side = orig_side + expansion_length * 2.0
+        return round(new_side * new_side, 2)
+
+    def run_single_sa(self):
+        """執行單一線程之雙時間尺度模擬退火"""
         tl_blocks, tr_blocks, bl_blocks, br_blocks = [], [], [], []
         l_blocks, r_blocks, t_blocks, b_blocks = [], [], [], []
         core_blocks = []
@@ -303,52 +381,84 @@ class ICCADSolver:
                 core_blocks.append(name)
 
         names = list(self.blocks.keys())
-        if warm_start and init_pos is not None and init_neg is not None:
-            pos_seq = list(init_pos)
-            neg_seq = list(init_neg)
-            T = 500.0
-        else:
-            pos_seq = tl_blocks + t_blocks + tr_blocks + l_blocks + core_blocks + r_blocks + bl_blocks + b_blocks + br_blocks
-            neg_seq = bl_blocks + b_blocks + br_blocks + l_blocks + core_blocks + r_blocks + tl_blocks + t_blocks + tr_blocks
-            T = 10000.0
+        pos_seq = tl_blocks + t_blocks + tr_blocks + l_blocks + core_blocks + r_blocks + bl_blocks + b_blocks + br_blocks
+        neg_seq = bl_blocks + b_blocks + br_blocks + l_blocks + core_blocks + r_blocks + tl_blocks + t_blocks + tr_blocks
         
-        best_cost, best_x, best_y = self.eval_sequence_pair(pos_seq, neg_seq)
+        T = 10000.0
+        best_cost = float('inf')
+        best_x = {name: 0.0 for name in names}
+        best_y = {name: 0.0 for name in names}
         best_pos, best_neg = pos_seq[:], neg_seq[:]
         best_sizes = {name: (b.width, b.height) for name, b in self.blocks.items()}
         
-        cooling_rate = 0.98
-        iter_per_T = 3000
+        cooling_rate = 0.95
+        iter_per_T = 1000
+        
+        update_count = 0
+        temp_step = 0
         
         while T > 1.0:
-            if time.time() - self.start_time > self.TIME_LIMIT:
-                print("Time limit approaching! Terminating SA.")
-                break
+            temp_step += 1
+            sa_padding = 12.0 * (T / 2000.0) if T <= 2000.0 else 12.0
+            
+            # 雙時間尺度：低溫時定時更新 Soft Block 面積與繞線 (Macro step)
+            if T <= 2000.0 and temp_step % 5 == 0:
+                for name, b in self.blocks.items():
+                    b.width, b.height = best_sizes[name]
+                    b.x = best_x[name]
+                    b.y = best_y[name]
+                    
+                self.channels = []
+                self.routing_paths = []
+                self.graph = RoutingGraph()
+                for b in self.blocks.values():
+                    b.ft_nets_count = 0
+                    
+                self.extract_channels()
+                self.route_a_star()
                 
+                # 漸進式放大 Soft Block (20%, 40%, 80%, 100%)
+                scale = min(1.0, 0.2 + 0.2 * update_count)
+                update_count += 1
+                
+                for b in self.blocks.values():
+                    if b.type == 'SOFT':
+                        nets = b.ft_nets_count
+                        expanded_area = self.get_expanded_area(b, nets)
+                        b.target_area = b.base_area + scale * (expanded_area - b.base_area)
+                        
+                        aspect_ratio = b.width / b.height if b.height > 0 else 1.0
+                        b.height = math.sqrt(b.target_area / aspect_ratio)
+                        b.width = b.target_area / b.height
+                        
+                best_sizes = {name: (b.width, b.height) for name, b in self.blocks.items()}
+            
+            # 微觀尺度：快速位置形狀擾動 (Micro step)
             for _ in range(iter_per_T):
                 new_pos, new_neg = pos_seq[:], neg_seq[:]
                 op = random.choice([1, 2, 3, 4, 5])
                 
                 undo_b = None
-                undo_w, undo_h = 0, 0
+                undo_w, undo_h = 0.0, 0.0
                 
-                if op == 1: # Swap pos
+                if op == 1:
                     i, j = random.sample(range(len(names)), 2)
                     new_pos[i], new_pos[j] = new_pos[j], new_pos[i]
-                elif op == 2: # Swap neg
+                elif op == 2:
                     i, j = random.sample(range(len(names)), 2)
                     new_neg[i], new_neg[j] = new_neg[j], new_neg[i]
-                elif op == 3: # Swap both
+                elif op == 3:
                     i, j = random.sample(range(len(names)), 2)
                     new_pos[i], new_pos[j] = new_pos[j], new_pos[i]
                     new_neg[i], new_neg[j] = new_neg[j], new_neg[i]
-                elif op == 4: # Rotate MACRO or SOFT
+                elif op == 4:
                     b_name = random.choice(names)
                     b = self.blocks[b_name]
                     if b.type in ['MACRO', 'SOFT']:
                         undo_b = b
                         undo_w, undo_h = b.width, b.height
                         b.width, b.height = b.height, b.width
-                elif op == 5: # Resize SOFT
+                elif op == 5:
                     b_name = random.choice(names)
                     b = self.blocks[b_name]
                     if b.type == 'SOFT':
@@ -358,35 +468,98 @@ class ICCADSolver:
                         b.height = math.sqrt(b.target_area / new_aspect)
                         b.width = b.target_area / b.height
                         
-                cost, x_c, y_c = self.eval_sequence_pair(new_pos, new_neg)
-                delta = cost - best_cost
+                # 序列對計算與 HPWL 線長估算
+                cost, x_c, y_c = self.eval_sequence_pair(new_pos, new_neg, sa_padding)
+                
+                hpwl = 0.0
+                for conn in self.connections:
+                    src_name = conn.src_block
+                    dst_name = conn.dst_block
+                    cx1 = x_c[src_name] + self.blocks[src_name].width / 2.0
+                    cy1 = y_c[src_name] + self.blocks[src_name].height / 2.0
+                    cx2 = x_c[dst_name] + self.blocks[dst_name].width / 2.0
+                    cy2 = y_c[dst_name] + self.blocks[dst_name].height / 2.0
+                    hpwl += (abs(cx1 - cx2) + abs(cy1 - cy2)) * conn.net_count
+                    
+                total_cost = cost + self.alpha * hpwl
+                delta = total_cost - best_cost
                 
                 if delta < 0 or random.random() < math.exp(-delta / T):
                     pos_seq, neg_seq = new_pos, new_neg
-                    if cost < best_cost:
-                        best_cost = cost
+                    if total_cost < best_cost:
+                        best_cost = total_cost
                         best_x, best_y = x_c, y_c
-                        self.best_pos, self.best_neg = pos_seq[:], neg_seq[:]
+                        best_pos, best_neg = pos_seq[:], neg_seq[:]
                         best_sizes = {name: (b.width, b.height) for name, b in self.blocks.items()}
                 else:
-                    # Undo
                     if undo_b:
                         undo_b.width, undo_b.height = undo_w, undo_h
+                        
             T *= cooling_rate
             
-        # Apply Best
+        # 後處理：壓縮與邊緣貼齊 (EDGE-snap)
         for name, b in self.blocks.items():
             b.width, b.height = best_sizes[name]
-        self.eval_sequence_pair(self.best_pos, self.best_neg)
+            
+        # 2. 以緊密座標佈局，先跑一次通道提取與 A* 繞線取得真實的最終 Feedthrough 數量
+        _, compact_x, compact_y = self.eval_sequence_pair(best_pos, best_neg, padding=0.0)
         for name, b in self.blocks.items():
-            b.x = best_x[name]
-            b.y = best_y[name]
-        print(f"Floorplanning done. Best Cost: {best_cost}")
+            b.x = compact_x[name]
+            b.y = compact_y[name]
+            
+        self.channels = []
+        self.routing_paths = []
+        self.graph = RoutingGraph()
+        for b in self.blocks.values():
+            b.ft_nets_count = 0
+        self.extract_channels()
+        self.route_a_star()
+        
+        # 3. 根據最終繞線的 Feedthrough 實際數量，將 Soft Block 進行物理放大！
+        for b in self.blocks.values():
+            if b.type == 'SOFT':
+                nets = b.ft_nets_count
+                if nets > 0:
+                    final_area = self.get_expanded_area(b, nets)
+                    aspect_ratio = b.width / b.height if b.height > 0 else 1.0
+                    b.height = math.sqrt(final_area / aspect_ratio)
+                    b.width = final_area / b.height
+                    
+        # 更新最佳尺寸字典
+        best_sizes = {name: (b.width, b.height) for name, b in self.blocks.items()}
+        
+        # 4. 用最終放大後的尺寸重新進行緊密 Sequence Pair 座標計算，確保 100% 無重疊
+        _, compact_x, compact_y = self.eval_sequence_pair(best_pos, best_neg, padding=0.0)
+        for name, b in self.blocks.items():
+            b.x = compact_x[name]
+            b.y = compact_y[name]
+            
+        # 5. 執行動態貼邊
+        self.edge_snap()
+        
+        # 6. 重新跑最後一次佈線，使輸出路徑與貼邊後的座標完全一致
+        self.channels = []
+        self.routing_paths = []
+        self.graph = RoutingGraph()
+        for b in self.blocks.values():
+            b.ft_nets_count = 0
+        self.extract_channels()
+        self.route_a_star()
+        
+        best_x_snapped = {name: b.x for name, b in self.blocks.items()}
+        best_y_snapped = {name: b.y for name, b in self.blocks.items()}
+        
+        max_x = max([b.x + b.width for b in self.blocks.values()])
+        max_y = max([b.y + b.height for b in self.blocks.values()])
+        final_area = max_x * max_y
+        
+        return best_pos, best_neg, best_sizes, final_area, best_x_snapped, best_y_snapped, self.channels, self.routing_paths
 
-    # --- 模組 B：通道提取與圖論建構 ---
     def extract_channels(self):
-        print("[Module B] Channel Extraction...")
-        x_coords = set([0.0, self.outline_width])
+        max_x = max([b.x + b.width for b in self.blocks.values()]) if self.blocks else self.outline_width
+        max_y = max([b.y + b.height for b in self.blocks.values()]) if self.blocks else self.outline_height
+        
+        x_coords = set([0.0, max_x])
         for b in self.blocks.values():
             x_coords.add(b.x)
             x_coords.add(b.x + b.width)
@@ -397,7 +570,6 @@ class ICCADSolver:
             x1, x2 = x_coords[i], x_coords[i+1]
             if x2 - x1 < 0.01: continue
             
-            # Find vertical empty spaces in this strip
             y_intervals = []
             for b in self.blocks.values():
                 if b.x <= x1 + 0.01 and (b.x + b.width) >= x2 - 0.01:
@@ -410,8 +582,8 @@ class ICCADSolver:
                     self.channels.append(Channel(f"CH{channel_id}", x1, curr_y, x2-x1, y_start-curr_y))
                     channel_id += 1
                 curr_y = max(curr_y, y_end)
-            if curr_y < self.outline_height - 0.01:
-                self.channels.append(Channel(f"CH{channel_id}", x1, curr_y, x2-x1, self.outline_height-curr_y))
+            if curr_y < max_y - 0.01:
+                self.channels.append(Channel(f"CH{channel_id}", x1, curr_y, x2-x1, max_y-curr_y))
                 channel_id += 1
                 
         # Build Graph
@@ -424,7 +596,6 @@ class ICCADSolver:
         for i in range(len(all_rects)):
             for j in range(i+1, len(all_rects)):
                 r1, r2 = all_rects[i], all_rects[j]
-                # Check Overlap
                 x_overlap = max(0, min(r1.x + r1.width, r2.x + r2.width) - max(r1.x, r2.x))
                 y_overlap = max(0, min(r1.y + r1.height, r2.y + r2.height) - max(r1.y, r2.y))
                 
@@ -439,8 +610,6 @@ class ICCADSolver:
 
     # --- 模組 C：動態全域繞線 ---
     def route_a_star(self):
-        print("[Module C] Dynamic Global Routing...")
-        # Sort by net count descending
         self.connections.sort(key=lambda c: c.net_count, reverse=True)
         
         for conn in self.connections:
@@ -448,7 +617,6 @@ class ICCADSolver:
             dst = conn.dst_block
             nets = conn.net_count
             
-            # A* Search
             queue = []
             heapq.heappush(queue, (0.0, src, [src]))
             visited = set()
@@ -476,10 +644,10 @@ class ICCADSolver:
                         cx1, cy1 = curr_obj.x + curr_obj.width/2, curr_obj.y + curr_obj.height/2
                         cx2, cy2 = dst_obj.x + dst_obj.width/2, dst_obj.y + dst_obj.height/2
                         dist = abs(cx1 - cx2) + abs(cy1 - cy2)
-                        step_cost = dist # Arrived
+                        step_cost = dist
                     elif isinstance(n_obj, Block):
                         if n_obj.type in ['MACRO', 'EDGE']:
-                            continue # INF cost, skip
+                            continue
                         elif n_obj.type == 'SOFT':
                             area_penalty = n_obj.get_ft_penalty_area(nets)
                             curr_obj = self.graph.nodes[current]
@@ -495,7 +663,6 @@ class ICCADSolver:
                         dir_char = 'V' if edge_type == 'H_EDGE' else 'H'
                         step_cost = dist + n_obj.get_routing_penalty(nets, dir_char)
                         
-                    # HPWL Heuristic
                     src_obj, dst_obj = self.graph.nodes[current], self.graph.nodes[dst]
                     h = abs(src_obj.x - dst_obj.x) + abs(src_obj.y - dst_obj.y)
                     
@@ -523,7 +690,6 @@ class ICCADSolver:
                     
                 self.routing_paths.append(Path(nets, segments))
                 
-                # Update traffic for next iterations
                 for i in range(len(found_path)):
                     node = found_path[i]
                     n_obj = self.graph.nodes[node]
@@ -531,74 +697,64 @@ class ICCADSolver:
                         n_obj.ft_nets_count += nets
                     elif isinstance(n_obj, Channel):
                         n_obj.horizontal_nets_count += nets
-            else:
-                print(f"Warning: Route failed for {src} to {dst}")
 
-    def solve(self):
-        self.floorplanning_sa()
+    def solve(self, filepath):
+        """主入口：啟動多進程 (8個獨立進程) 平行模擬退火探索"""
+        print(f"Starting Multi-process Parallel Simulated Annealing (8 Workers) on {filepath}...")
         
-        # Save original aspect ratios from SA
-        sa_aspect_ratios = {}
-        for name, b in self.blocks.items():
-            if b.height > 0:
-                sa_aspect_ratios[name] = b.width / b.height
-            else:
-                sa_aspect_ratios[name] = 1.0
-
-        print("Starting Iterative Routing and Floorplan Expansion...")
-        for iteration in range(3):
-            print(f"--- Routing Pass {iteration + 1} ---")
-            self.extract_channels()
-            self.route_a_star()
+        # 啟動並行進程池 (相容 Python 3.6)
+        pool = multiprocessing.Pool(processes=8)
+        
+        results = []
+        # 給予 8 個獨立隨機子進程不同的隨機種子
+        for i in range(8):
+            seed = random.randint(1, 1000000)
+            results.append(pool.apply_async(sa_worker, args=(filepath, seed)))
             
-            changed = False
-            for b in self.blocks.values():
-                if b.type == 'SOFT':
-                    nets = b.ft_nets_count
-                    rate = 0.0
-                    if nets <= 3000: rate = b.ft_conversion_rates[0]
-                    elif nets <= 6000: rate = b.ft_conversion_rates[1]
-                    elif nets <= 9000: rate = b.ft_conversion_rates[2]
-                    else: rate = b.ft_conversion_rates[3]
-                        
-                    # Calculate new area mathematically based on spec
-                    expansion_length = math.ceil((nets / 25.0) * rate / 2.0)
-                    orig_side = math.sqrt(b.base_area)
-                    new_side = orig_side + expansion_length * 2.0
-                    new_area = round(new_side * new_side, 2)
-                    
-                    # Apply area while preserving SA aspect ratio!
-                    aspect_ratio = sa_aspect_ratios[b.name]
-                    new_h = math.sqrt(new_area / aspect_ratio)
-                    new_w = new_area / new_h
-                    
-                    if abs(b.width - new_w) > 0.1 or abs(b.height - new_h) > 0.1:
-                        changed = True
-                        if iteration < 2:
-                            b.width = new_w
-                            b.height = new_h
-                            b.target_area = new_area
+        pool.close()
+        pool.join()
+        
+        # 挑選出 8 個進程中表現最佳（面積最小且無邊界違規）的擺放佈局
+        best_res = None
+        min_cost = float('inf')
+        
+        for r in results:
+            res = r.get()
+            best_pos, best_neg, best_sizes, final_area, best_x_snapped, best_y_snapped, channels, routing_paths = res
             
-            if not changed and iteration > 0:
-                print(f"Routing converged after {iteration + 1} passes!")
-                break
+            # 計算是否違反 Outline
+            outline_violation = 0.0
+            for name, (w, h) in best_sizes.items():
+                cx = best_x_snapped[name]
+                cy = best_y_snapped[name]
+                if cx < -0.01 or cy < -0.01 or (cx + w) > self.outline_width + 0.01 or (cy + h) > self.outline_height + 0.01:
+                    outline_violation += 10000000
+                    
+            cost_key = final_area + outline_violation
+            if cost_key < min_cost:
+                min_cost = cost_key
+                best_res = res
                 
-            if iteration < 2:
-                print("Floorplan expanded. Running full SA to strictly enforce outline and boundary rules...")
-                self.floorplanning_sa(init_pos=self.best_pos, init_neg=self.best_neg, warm_start=True)
-                    
-                # Reset state for next routing pass
-                self.channels = []
-                self.routing_paths = []
-                self.graph = RoutingGraph()
-                for b in self.blocks.values():
-                    b.ft_nets_count = 0
+        # 應用最佳結果
+        best_pos, best_neg, best_sizes, final_area, best_x_snapped, best_y_snapped, channels, routing_paths = best_res
+        
+        for name, b in self.blocks.items():
+            b.width, b.height = best_sizes[name]
+            b.x = best_x_snapped[name]
+            b.y = best_y_snapped[name]
+            
+        self.channels = channels
+        self.routing_paths = routing_paths
+        
+        print(f"Multi-process optimization done. Best Snapped Area: {final_area}")
 
     # --- 輸出模組 ---
     def write_output(self, filepath):
         print(f"Writing output to {filepath}...")
+        max_x = max([b.x + b.width for b in self.blocks.values()]) if self.blocks else self.outline_width
+        max_y = max([b.y + b.height for b in self.blocks.values()]) if self.blocks else self.outline_height
         with open(filepath, 'w', encoding='utf-8') as f:
-            f.write(f"OUTLINE {self.outline_width:.4f} {self.outline_height:.4f}\n")
+            f.write(f"OUTLINE {max_x:.4f} {max_y:.4f}\n")
             f.write("END\n\n")
             
             f.write("BLOCK\n")
@@ -621,12 +777,19 @@ class ICCADSolver:
                 f.write(f"{path_str}\n")
             f.write("END\n")
 
+# --- 模組外部平行 Worker 函式 (必備，解決 Windows 及 Python 3.6 的序列化要求) ---
+def sa_worker(filepath, seed):
+    random.seed(seed)
+    solver = ICCADSolver()
+    solver.parse_input(filepath)
+    return solver.run_single_sa()
+
 if __name__ == "__main__":
     if len(sys.argv) < 3:
-        print("Usage: python solver.py <input.txt> <output.cfg>")
+        print("Usage: python solver.py <input.csv> <output.cfg>")
         sys.exit(1)
         
     solver = ICCADSolver()
     solver.parse_input(sys.argv[1])
-    solver.solve()
+    solver.solve(sys.argv[1])
     solver.write_output(sys.argv[2])
