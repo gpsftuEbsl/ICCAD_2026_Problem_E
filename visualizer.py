@@ -219,83 +219,49 @@ def draw_layout(outline_w, outline_h, blocks_dict, channels_dict, paths, overlap
         m = len(segs) // 2
         if m >= 1:
             boundary_segs = []
-            boundaries = []
             for j in range(m):
                 n1, e1 = segs[2*j]
                 n2, e2 = segs[2*j + 1]
                 seg = get_boundary_segment(n1, e1, n2, e2, blocks_dict, channels_dict)
                 boundary_segs.append(seg)
-                if seg:
-                    x_start, y_start, x_end, y_end = seg
-                    gp = ((x_start + x_end)/2, (y_start + y_end)/2)
-                else:
-                    gp = (0, 0)
-                boundaries.append(gp)
             
-            guiding_info = []
-            
-            pt_list = list(boundaries[0])
-            guiding_points.append(pt_list)
-            guiding_info.append({'type': 'boundary', 'idx': 0})
-            
-            for i in range(1, m):
-                node_name = segs[2*i][0]
-                obj = blocks_dict.get(node_name) or channels_dict.get(node_name)
-                if obj:
-                    center = [obj['x'] + obj['w']/2, obj['y'] + obj['h']/2]
-                    guiding_points.append(center)
-                    guiding_info.append({'type': 'center'})
+            # Start point is first boundary's midpoint
+            first_seg = boundary_segs[0]
+            if first_seg is not None:
+                x_start, y_start, x_end, y_end = first_seg
+                curr_x = (x_start + x_end) / 2
+                curr_y = (y_start + y_end) / 2
+                guiding_points.append([curr_x, curr_y])
                 
-                pt_list = list(boundaries[i])
-                guiding_points.append(pt_list)
-                guiding_info.append({'type': 'boundary', 'idx': i})
-            
-            # Coordinate alignment pass to align consecutive vertical/horizontal points
-            for k in range(len(guiding_points)):
-                if guiding_info[k]['type'] == 'boundary':
-                    b_idx = guiding_info[k]['idx']
-                    seg = boundary_segs[b_idx]
-                    if not seg:
+                # Route sequentially using 'Coordinate Inheritance'
+                for j in range(1, m):
+                    seg = boundary_segs[j]
+                    if seg is None:
                         continue
-                    x_start, y_start, x_end, y_end = seg
-                    y_min, y_max = min(y_start, y_end), max(y_start, y_end)
-                    x_min, x_max = min(x_start, x_end), max(x_start, x_end)
+                    xs, ys, xe, ye = seg
                     
-                    # Check if boundary is vertical
-                    if abs(x_start - x_end) < 1e-5:
-                        y_prev = guiding_points[k-1][1] if k > 0 else None
-                        y_next = guiding_points[k+1][1] if k < len(guiding_points) - 1 else None
-                        
-                        target_y = None
-                        if y_prev is not None and y_min <= y_prev <= y_max:
-                            target_y = y_prev
-                        elif y_next is not None and y_min <= y_next <= y_max:
-                            target_y = y_next
-                        elif y_prev is not None:
-                            target_y = max(y_min, min(y_max, y_prev))
-                        elif y_next is not None:
-                            target_y = max(y_min, min(y_max, y_next))
-                            
-                        if target_y is not None:
-                            guiding_points[k][1] = target_y
-                            
-                    # Check if boundary is horizontal
-                    elif abs(y_start - y_end) < 1e-5:
-                        x_prev = guiding_points[k-1][0] if k > 0 else None
-                        x_next = guiding_points[k+1][0] if k < len(guiding_points) - 1 else None
-                        
-                        target_x = None
-                        if x_prev is not None and x_min <= x_prev <= x_max:
-                            target_x = x_prev
-                        elif x_next is not None and x_min <= x_next <= x_max:
-                            target_x = x_next
-                        elif x_prev is not None:
-                            target_x = max(x_min, min(x_max, x_prev))
-                        elif x_next is not None:
-                            target_x = max(x_min, min(x_max, x_next))
-                            
-                        if target_x is not None:
-                            guiding_points[k][0] = target_x
+                    is_vertical = abs(xs - xe) < abs(ys - ye)
+                    if is_vertical:
+                        # Vertical boundary: X is fixed, Y ranges from min(ys, ye) to max(ys, ye)
+                        x_boundary = (xs + xe) / 2
+                        y_min, y_max = min(ys, ye), max(ys, ye)
+                        if y_min <= curr_y <= y_max:
+                            next_y = curr_y
+                        else:
+                            next_y = max(y_min, min(y_max, curr_y))
+                        next_x = x_boundary
+                    else:
+                        # Horizontal boundary: Y is fixed, X ranges from min(xs, xe) to max(xs, xe)
+                        y_boundary = (ys + ye) / 2
+                        x_min, x_max = min(xs, xe), max(xs, xe)
+                        if x_min <= curr_x <= x_max:
+                            next_x = curr_x
+                        else:
+                            next_x = max(x_min, min(x_max, curr_x))
+                        next_y = y_boundary
+                    
+                    curr_x, curr_y = next_x, next_y
+                    guiding_points.append([curr_x, curr_y])
             
         # Draw Manhattan lines between guiding points
         for i in range(len(guiding_points)-1):
