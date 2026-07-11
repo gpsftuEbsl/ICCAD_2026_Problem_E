@@ -213,6 +213,19 @@ def draw_layout(outline_w, outline_h, blocks_dict, channels_dict, paths, overlap
             gp = get_guiding_point(n1, e1, n2, e2, blocks_dict, channels_dict)
             guiding_points.append(gp)
             
+        # 延伸起點與終點至方塊/晶片的中間 (Block Centers)
+        if len(segs) >= 2:
+            start_node = segs[0][0]
+            end_node = segs[-1][0]
+            start_obj = blocks_dict.get(start_node) or channels_dict.get(start_node)
+            end_obj = blocks_dict.get(end_node) or channels_dict.get(end_node)
+            if start_obj:
+                start_center = (start_obj['x'] + start_obj['w']/2, start_obj['y'] + start_obj['h']/2)
+                guiding_points.insert(0, start_center)
+            if end_obj:
+                end_center = (end_obj['x'] + end_obj['w']/2, end_obj['y'] + end_obj['h']/2)
+                guiding_points.append(end_center)
+            
         # Draw Manhattan lines between guiding points
         for i in range(len(guiding_points)-1):
             x1, y1 = guiding_points[i]
