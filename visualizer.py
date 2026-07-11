@@ -133,10 +133,11 @@ def find_overlaps(blocks_list, channels_list):
                 })
     return overlaps
 
-def get_guiding_point(n1, edge1, n2, edge2, blocks, channels):
+def get_boundary_segment(n1, edge1, n2, edge2, blocks, channels):
     obj1 = blocks.get(n1) or channels.get(n1)
     obj2 = blocks.get(n2) or channels.get(n2)
-    if not obj1 or not obj2: return (0, 0)
+    if not obj1 or not obj2:
+        return None
     
     # x_start, y_start, x_end, y_end of overlap
     x_start = max(obj1['x'], obj2['x'])
@@ -144,7 +145,14 @@ def get_guiding_point(n1, edge1, n2, edge2, blocks, channels):
     x_end = min(obj1['x'] + obj1['w'], obj2['x'] + obj2['w'])
     y_end = min(obj1['y'] + obj1['h'], obj2['y'] + obj2['h'])
     
+    return x_start, y_start, x_end, y_end
+
+def get_guiding_point(n1, edge1, n2, edge2, blocks, channels):
+    seg = get_boundary_segment(n1, edge1, n2, edge2, blocks, channels)
+    if not seg: return (0, 0)
+    x_start, y_start, x_end, y_end = seg
     return (x_start + x_end)/2, (y_start + y_end)/2
+
 
 def draw_layout(outline_w, outline_h, blocks_dict, channels_dict, paths, overlaps, save_path=None, max_w=None, max_h=None):
     fig, ax = plt.subplots(figsize=(16, 12))
@@ -210,21 +218,84 @@ def draw_layout(outline_w, outline_h, blocks_dict, channels_dict, paths, overlap
         guiding_points = []
         m = len(segs) // 2
         if m >= 1:
+            boundary_segs = []
             boundaries = []
             for j in range(m):
                 n1, e1 = segs[2*j]
                 n2, e2 = segs[2*j + 1]
-                gp = get_guiding_point(n1, e1, n2, e2, blocks_dict, channels_dict)
+                seg = get_boundary_segment(n1, e1, n2, e2, blocks_dict, channels_dict)
+                boundary_segs.append(seg)
+                if seg:
+                    x_start, y_start, x_end, y_end = seg
+                    gp = ((x_start + x_end)/2, (y_start + y_end)/2)
+                else:
+                    gp = (0, 0)
                 boundaries.append(gp)
             
-            guiding_points.append(boundaries[0])
+            guiding_info = []
+            
+            pt_list = list(boundaries[0])
+            guiding_points.append(pt_list)
+            guiding_info.append({'type': 'boundary', 'idx': 0})
+            
             for i in range(1, m):
                 node_name = segs[2*i][0]
                 obj = blocks_dict.get(node_name) or channels_dict.get(node_name)
                 if obj:
-                    center = (obj['x'] + obj['w']/2, obj['y'] + obj['h']/2)
+                    center = [obj['x'] + obj['w']/2, obj['y'] + obj['h']/2]
                     guiding_points.append(center)
-                guiding_points.append(boundaries[i])
+                    guiding_info.append({'type': 'center'})
+                
+                pt_list = list(boundaries[i])
+                guiding_points.append(pt_list)
+                guiding_info.append({'type': 'boundary', 'idx': i})
+            
+            # Coordinate alignment pass to align consecutive vertical/horizontal points
+            for k in range(len(guiding_points)):
+                if guiding_info[k]['type'] == 'boundary':
+                    b_idx = guiding_info[k]['idx']
+                    seg = boundary_segs[b_idx]
+                    if not seg:
+                        continue
+                    x_start, y_start, x_end, y_end = seg
+                    y_min, y_max = min(y_start, y_end), max(y_start, y_end)
+                    x_min, x_max = min(x_start, x_end), max(x_start, x_end)
+                    
+                    # Check if boundary is vertical
+                    if abs(x_start - x_end) < 1e-5:
+                        y_prev = guiding_points[k-1][1] if k > 0 else None
+                        y_next = guiding_points[k+1][1] if k < len(guiding_points) - 1 else None
+                        
+                        target_y = None
+                        if y_prev is not None and y_min <= y_prev <= y_max:
+                            target_y = y_prev
+                        elif y_next is not None and y_min <= y_next <= y_max:
+                            target_y = y_next
+                        elif y_prev is not None:
+                            target_y = max(y_min, min(y_max, y_prev))
+                        elif y_next is not None:
+                            target_y = max(y_min, min(y_max, y_next))
+                            
+                        if target_y is not None:
+                            guiding_points[k][1] = target_y
+                            
+                    # Check if boundary is horizontal
+                    elif abs(y_start - y_end) < 1e-5:
+                        x_prev = guiding_points[k-1][0] if k > 0 else None
+                        x_next = guiding_points[k+1][0] if k < len(guiding_points) - 1 else None
+                        
+                        target_x = None
+                        if x_prev is not None and x_min <= x_prev <= x_max:
+                            target_x = x_prev
+                        elif x_next is not None and x_min <= x_next <= x_max:
+                            target_x = x_next
+                        elif x_prev is not None:
+                            target_x = max(x_min, min(x_max, x_prev))
+                        elif x_next is not None:
+                            target_x = max(x_min, min(x_max, x_next))
+                            
+                        if target_x is not None:
+                            guiding_points[k][0] = target_x
             
         # Draw Manhattan lines between guiding points
         for i in range(len(guiding_points)-1):
