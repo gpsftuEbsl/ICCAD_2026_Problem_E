@@ -62,7 +62,19 @@ bool Solver::parse_input(const std::string& filepath) {
         
         std::string first_cell = row[0];
         
-        if (first_cell.rfind("BLK", 0) == 0) {
+        if (current_section == "CONNECTION" && first_cell.rfind("BLK", 0) == 0) {
+            std::string src = first_cell;
+            for (size_t i = 1; i < row.size() && i - 1 < block_headers.size(); ++i) {
+                if (!row[i].empty()) {
+                    int nets_count = std::stoi(row[i]);
+                    if (nets_count > 0) {
+                        std::string dst = block_headers[i - 1];
+                        connections.push_back(Connection(src, dst, nets_count));
+                    }
+                }
+            }
+        }
+        else if (first_cell.rfind("BLK", 0) == 0) {
             std::string name = first_cell;
             double area = std::stod(row[1]);
             std::string width_str = row[2];
@@ -151,18 +163,6 @@ bool Solver::parse_input(const std::string& filepath) {
                 }
             }
         }
-        else if (current_section == "CONNECTION" && first_cell.rfind("BLK", 0) == 0) {
-            std::string src = first_cell;
-            for (size_t i = 1; i < row.size() && i - 1 < block_headers.size(); ++i) {
-                if (!row[i].empty()) {
-                    int nets_count = std::stoi(row[i]);
-                    if (nets_count > 0) {
-                        std::string dst = block_headers[i - 1];
-                        connections.push_back(Connection(src, dst, nets_count));
-                    }
-                }
-            }
-        }
     }
     
     file.close();
@@ -234,10 +234,10 @@ double Solver::eval_sequence_pair(const std::vector<int>& pos,
     
     double penalty = 0.0;
     if (max_x > outline_width) {
-        penalty += (max_x - outline_width) * 1000000.0;
+        penalty += (max_x - outline_width) * 100000000.0;
     }
     if (max_y > outline_height) {
-        penalty += (max_y - outline_height) * 1000000.0;
+        penalty += (max_y - outline_height) * 100000000.0;
     }
     
     // EDGE block guidance penalty
@@ -933,13 +933,154 @@ void Solver::run_optimization(int time_limit_sec) {
         th.join();
     }
     
-    // Select the best result
+    // Select the best result by evaluating their actual final post-processed outline
     SAResult best_result;
-    best_result.cost = 1e30;
+    double best_evaluated_cost = 1e30;
+    bool found_best = false;
+    
     for (auto& res : thread_results) {
-        if (res.cost < best_result.cost) {
-            best_result = res;
+        Solver eval_solver = *this;
+        eval_solver.pos_seq = res.pos;
+        eval_solver.neg_seq = res.neg;
+        for (int i = 0; i < num_blocks; ++i) {
+            eval_solver.blocks_by_id[i].width = res.sizes[i].first;
+            eval_solver.blocks_by_id[i].height = res.sizes[i].second;
+            std::string name = eval_solver.block_names[i];
+            eval_solver.blocks[name].width = res.sizes[i].first;
+            eval_solver.blocks[name].height = res.sizes[i].second;
         }
+        
+        std::vector<double> compact_x(num_blocks), compact_y(num_blocks);
+        eval_solver.eval_sequence_pair(eval_solver.pos_seq, eval_solver.neg_seq, 0.0, compact_x, compact_y);
+        for (int i = 0; i < num_blocks; ++i) {
+            eval_solver.blocks_by_id[i].x = compact_x[i];
+            eval_solver.blocks_by_id[i].y = compact_y[i];
+            std::string name = eval_solver.block_names[i];
+            eval_solver.blocks[name].x = compact_x[i];
+            eval_solver.blocks[name].y = compact_y[i];
+        }
+        
+        eval_solver.extract_channels();
+        eval_solver.astar_route();
+        
+        for (int i = 0; i < num_blocks; ++i) {
+            auto& b = eval_solver.blocks_by_id[i];
+            b.ft_nets = eval_solver.blocks[b.name].ft_nets;
+            if (b.type == "SOFT" && b.ft_nets > 0) {
+                double final_area = eval_solver.get_expanded_area(b, b.ft_nets);
+                double aspect = b.width / b.height;
+                b.height = std::sqrt(final_area / aspect);
+                b.width = final_area / b.height;
+                eval_solver.blocks[b.name].width = b.width;
+                eval_solver.blocks[b.name].height = b.height;
+            }
+        }
+        
+        // Greedy aspect ratio adjustment to fit within outline limits
+        int max_attempts = 100;
+        for (int attempt = 0; attempt < max_attempts; ++attempt) {
+            eval_solver.eval_sequence_pair(eval_solver.pos_seq, eval_solver.neg_seq, 0.0, compact_x, compact_y);
+            for (int i = 0; i < num_blocks; ++i) {
+                eval_solver.blocks_by_id[i].x = compact_x[i];
+                eval_solver.blocks_by_id[i].y = compact_y[i];
+                std::string name = eval_solver.block_names[i];
+                eval_solver.blocks[name].x = compact_x[i];
+                eval_solver.blocks[name].y = compact_y[i];
+            }
+            eval_solver.edge_snap();
+            for (int i = 0; i < num_blocks; ++i) {
+                std::string name = eval_solver.block_names[i];
+                eval_solver.blocks[name].x = eval_solver.blocks_by_id[i].x;
+                eval_solver.blocks[name].y = eval_solver.blocks_by_id[i].y;
+            }
+            
+            double cur_max_x = 0.0;
+            double cur_max_y = 0.0;
+            for (auto& pair : eval_solver.blocks) {
+                cur_max_x = std::max(cur_max_x, pair.second.x + pair.second.width);
+                cur_max_y = std::max(cur_max_y, pair.second.y + pair.second.height);
+            }
+            
+            if (cur_max_x <= eval_solver.outline_width && cur_max_y <= eval_solver.outline_height) {
+                break;
+            }
+            
+            bool adjusted = false;
+            if (cur_max_x > eval_solver.outline_width) {
+                for (int i = 0; i < num_blocks; ++i) {
+                    auto& b = eval_solver.blocks_by_id[i];
+                    if (b.type == "SOFT") {
+                        double current_aspect = b.width / b.height;
+                        if (current_aspect > b.min_aspect_ratio) {
+                            double new_aspect = std::max(b.min_aspect_ratio, current_aspect * 0.98);
+                            double area = b.width * b.height;
+                            b.height = std::sqrt(area / new_aspect);
+                            b.width = area / b.height;
+                            eval_solver.blocks[b.name].width = b.width;
+                            eval_solver.blocks[b.name].height = b.height;
+                            adjusted = true;
+                        }
+                    }
+                }
+            }
+            if (cur_max_y > eval_solver.outline_height) {
+                for (int i = 0; i < num_blocks; ++i) {
+                    auto& b = eval_solver.blocks_by_id[i];
+                    if (b.type == "SOFT") {
+                        double current_aspect = b.width / b.height;
+                        if (current_aspect < b.max_aspect_ratio) {
+                            double new_aspect = std::min(b.max_aspect_ratio, current_aspect * 1.02);
+                            double area = b.width * b.height;
+                            b.height = std::sqrt(area / new_aspect);
+                            b.width = area / b.height;
+                            eval_solver.blocks[b.name].width = b.width;
+                            eval_solver.blocks[b.name].height = b.height;
+                            adjusted = true;
+                        }
+                    }
+                }
+            }
+            if (!adjusted) {
+                break;
+            }
+        }
+        
+        double max_x = 0.0;
+        double max_y = 0.0;
+        for (auto& pair : eval_solver.blocks) {
+            max_x = std::max(max_x, pair.second.x + pair.second.width);
+            max_y = std::max(max_y, pair.second.y + pair.second.height);
+        }
+        
+        double eval_penalty = 0.0;
+        if (max_x > eval_solver.outline_width) {
+            eval_penalty += (max_x - eval_solver.outline_width) * 1e12;
+        }
+        if (max_y > eval_solver.outline_height) {
+            eval_penalty += (max_y - eval_solver.outline_height) * 1e12;
+        }
+        
+        // EDGE block validation
+        for (auto& pair : eval_solver.blocks) {
+            auto& b = pair.second;
+            if (b.type == "EDGE") {
+                if (b.must_touch_L && std::abs(b.x) > 0.01) eval_penalty += std::abs(b.x) * 1e6;
+                if (b.must_touch_B && std::abs(b.y) > 0.01) eval_penalty += std::abs(b.y) * 1e6;
+                if (b.must_touch_R && std::abs(b.x - (max_x - b.width)) > 0.01) eval_penalty += std::abs(b.x - (max_x - b.width)) * 1e6;
+                if (b.must_touch_T && std::abs(b.y - (max_y - b.height)) > 0.01) eval_penalty += std::abs(b.y - (max_y - b.height)) * 1e6;
+            }
+        }
+        
+        double evaluated_cost = max_x * max_y + eval_penalty;
+        if (evaluated_cost < best_evaluated_cost) {
+            best_evaluated_cost = evaluated_cost;
+            best_result = res;
+            found_best = true;
+        }
+    }
+    
+    if (!found_best && !thread_results.empty()) {
+        best_result = thread_results[0];
     }
     
     pos_seq = best_result.pos;
@@ -948,20 +1089,17 @@ void Solver::run_optimization(int time_limit_sec) {
         blocks_by_id[i].width = best_result.sizes[i].first;
         blocks_by_id[i].height = best_result.sizes[i].second;
         
-        // Sync to blocks map
         std::string name = block_names[i];
         blocks[name].width = best_result.sizes[i].first;
         blocks[name].height = best_result.sizes[i].second;
     }
     
-    // Post-processing
     std::vector<double> compact_x(num_blocks), compact_y(num_blocks);
     eval_sequence_pair(pos_seq, neg_seq, 0.0, compact_x, compact_y);
     for (int i = 0; i < num_blocks; ++i) {
         blocks_by_id[i].x = compact_x[i];
         blocks_by_id[i].y = compact_y[i];
         
-        // Sync to blocks map
         std::string name = block_names[i];
         blocks[name].x = compact_x[i];
         blocks[name].y = compact_y[i];
@@ -970,7 +1108,6 @@ void Solver::run_optimization(int time_limit_sec) {
     extract_channels();
     astar_route();
     
-    // Physically expand soft blocks based on final feedthrough counts
     for (int i = 0; i < num_blocks; ++i) {
         auto& b = blocks_by_id[i];
         b.ft_nets = blocks[b.name].ft_nets;
@@ -980,30 +1117,78 @@ void Solver::run_optimization(int time_limit_sec) {
             b.height = std::sqrt(final_area / aspect);
             b.width = final_area / b.height;
             
-            // Sync to blocks map
             blocks[b.name].width = b.width;
             blocks[b.name].height = b.height;
         }
     }
     
-    eval_sequence_pair(pos_seq, neg_seq, 0.0, compact_x, compact_y);
-    for (int i = 0; i < num_blocks; ++i) {
-        blocks_by_id[i].x = compact_x[i];
-        blocks_by_id[i].y = compact_y[i];
+    // Greedy aspect ratio adjustment to fit within outline limits
+    int max_attempts = 100;
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        eval_sequence_pair(pos_seq, neg_seq, 0.0, compact_x, compact_y);
+        for (int i = 0; i < num_blocks; ++i) {
+            blocks_by_id[i].x = compact_x[i];
+            blocks_by_id[i].y = compact_y[i];
+            std::string name = block_names[i];
+            blocks[name].x = compact_x[i];
+            blocks[name].y = compact_y[i];
+        }
+        edge_snap();
+        for (int i = 0; i < num_blocks; ++i) {
+            std::string name = block_names[i];
+            blocks[name].x = blocks_by_id[i].x;
+            blocks[name].y = blocks_by_id[i].y;
+        }
         
-        // Sync to blocks map
-        std::string name = block_names[i];
-        blocks[name].x = compact_x[i];
-        blocks[name].y = compact_y[i];
-    }
-    
-    edge_snap();
-    
-    // Re-sync final coordinates to blocks map
-    for (int i = 0; i < num_blocks; ++i) {
-        std::string name = block_names[i];
-        blocks[name].x = blocks_by_id[i].x;
-        blocks[name].y = blocks_by_id[i].y;
+        double cur_max_x = 0.0;
+        double cur_max_y = 0.0;
+        for (auto& pair : blocks) {
+            cur_max_x = std::max(cur_max_x, pair.second.x + pair.second.width);
+            cur_max_y = std::max(cur_max_y, pair.second.y + pair.second.height);
+        }
+        
+        if (cur_max_x <= outline_width && cur_max_y <= outline_height) {
+            break;
+        }
+        
+        bool adjusted = false;
+        if (cur_max_x > outline_width) {
+            for (int i = 0; i < num_blocks; ++i) {
+                auto& b = blocks_by_id[i];
+                if (b.type == "SOFT") {
+                    double current_aspect = b.width / b.height;
+                    if (current_aspect > b.min_aspect_ratio) {
+                        double new_aspect = std::max(b.min_aspect_ratio, current_aspect * 0.98);
+                        double area = b.width * b.height;
+                        b.height = std::sqrt(area / new_aspect);
+                        b.width = area / b.height;
+                        blocks[b.name].width = b.width;
+                        blocks[b.name].height = b.height;
+                        adjusted = true;
+                    }
+                }
+            }
+        }
+        if (cur_max_y > outline_height) {
+            for (int i = 0; i < num_blocks; ++i) {
+                auto& b = blocks_by_id[i];
+                if (b.type == "SOFT") {
+                    double current_aspect = b.width / b.height;
+                    if (current_aspect < b.max_aspect_ratio) {
+                        double new_aspect = std::min(b.max_aspect_ratio, current_aspect * 1.02);
+                        double area = b.width * b.height;
+                        b.height = std::sqrt(area / new_aspect);
+                        b.width = area / b.height;
+                        blocks[b.name].width = b.width;
+                        blocks[b.name].height = b.height;
+                        adjusted = true;
+                    }
+                }
+            }
+        }
+        if (!adjusted) {
+            break;
+        }
     }
     
     extract_channels();

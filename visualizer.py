@@ -318,7 +318,11 @@ def main():
     outline_w, outline_h, blocks, channels, paths = parse_cfg(cfg_path)
     
     cfg_name = os.path.basename(cfg_path)
-    csv_name = os.path.splitext(cfg_name)[0] + ".csv"
+    base_name = os.path.splitext(cfg_name)[0]
+    for suffix in ["_cpp", "_opt", "_solver"]:
+        if base_name.endswith(suffix):
+            base_name = base_name[:-len(suffix)]
+    csv_name = base_name + ".csv"
     csv_dir = r"c:\Users\Terry\source\repos\ICCAD_E\E_testcase_20260618\testcase - upload - 20260618"
     csv_path = os.path.join(csv_dir, csv_name)
     
