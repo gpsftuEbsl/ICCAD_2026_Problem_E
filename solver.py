@@ -384,118 +384,154 @@ class ICCADSolver:
         pos_seq = tl_blocks + t_blocks + tr_blocks + l_blocks + core_blocks + r_blocks + bl_blocks + b_blocks + br_blocks
         neg_seq = bl_blocks + b_blocks + br_blocks + l_blocks + core_blocks + r_blocks + tl_blocks + t_blocks + tr_blocks
         
-        T = 10000.0
-        best_cost = float('inf')
-        best_x = {name: 0.0 for name in names}
-        best_y = {name: 0.0 for name in names}
-        best_pos, best_neg = pos_seq[:], neg_seq[:]
-        best_sizes = {name: (b.width, b.height) for name, b in self.blocks.items()}
-        
-        cooling_rate = 0.95
-        iter_per_T = 1000
-        
-        update_count = 0
-        temp_step = 0
-        
-        while T > 1.0:
-            temp_step += 1
-            sa_padding = 12.0 * (T / 2000.0) if T <= 2000.0 else 12.0
+        max_restarts = 3
+        for attempt in range(max_restarts):
+            T = 10000.0
+            best_cost = float('inf')
+            best_x = {name: 0.0 for name in names}
+            best_y = {name: 0.0 for name in names}
+            best_pos, best_neg = pos_seq[:], neg_seq[:]
+            best_sizes = {name: (b.width, b.height) for name, b in self.blocks.items()}
             
-            # 雙時間尺度：低溫時定時更新 Soft Block 面積與繞線 (Macro step)
-            if T <= 2000.0 and temp_step % 5 == 0:
-                for name, b in self.blocks.items():
-                    b.width, b.height = best_sizes[name]
-                    b.x = best_x[name]
-                    b.y = best_y[name]
-                    
-                self.channels = []
-                self.routing_paths = []
-                self.graph = RoutingGraph()
-                for b in self.blocks.values():
-                    b.ft_nets_count = 0
-                    
-                self.extract_channels()
-                self.route_a_star()
-                
-                # 漸進式放大 Soft Block (20%, 40%, 80%, 100%)
-                scale = min(1.0, 0.2 + 0.2 * update_count)
-                update_count += 1
-                
-                for b in self.blocks.values():
-                    if b.type == 'SOFT':
-                        nets = b.ft_nets_count
-                        expanded_area = self.get_expanded_area(b, nets)
-                        b.target_area = b.base_area + scale * (expanded_area - b.base_area)
-                        
-                        aspect_ratio = b.width / b.height if b.height > 0 else 1.0
-                        b.height = math.sqrt(b.target_area / aspect_ratio)
-                        b.width = b.target_area / b.height
-                        
-                best_sizes = {name: (b.width, b.height) for name, b in self.blocks.items()}
+            cooling_rate = 0.95
+            iter_per_T = 1000
             
-            # 微觀尺度：快速位置形狀擾動 (Micro step)
-            for _ in range(iter_per_T):
-                new_pos, new_neg = pos_seq[:], neg_seq[:]
-                op = random.choice([1, 2, 3, 4, 5])
+            update_count = 0
+            temp_step = 0
+            
+            while T > 1.0:
+                temp_step += 1
+                sa_padding = 12.0 * (T / 2000.0) if T <= 2000.0 else 12.0
                 
-                undo_b = None
-                undo_w, undo_h = 0.0, 0.0
-                
-                if op == 1:
-                    i, j = random.sample(range(len(names)), 2)
-                    new_pos[i], new_pos[j] = new_pos[j], new_pos[i]
-                elif op == 2:
-                    i, j = random.sample(range(len(names)), 2)
-                    new_neg[i], new_neg[j] = new_neg[j], new_neg[i]
-                elif op == 3:
-                    i, j = random.sample(range(len(names)), 2)
-                    new_pos[i], new_pos[j] = new_pos[j], new_pos[i]
-                    new_neg[i], new_neg[j] = new_neg[j], new_neg[i]
-                elif op == 4:
-                    b_name = random.choice(names)
-                    b = self.blocks[b_name]
-                    if b.type in ['MACRO', 'SOFT']:
-                        undo_b = b
-                        undo_w, undo_h = b.width, b.height
-                        b.width, b.height = b.height, b.width
-                elif op == 5:
-                    b_name = random.choice(names)
-                    b = self.blocks[b_name]
-                    if b.type == 'SOFT':
-                        undo_b = b
-                        undo_w, undo_h = b.width, b.height
-                        new_aspect = random.uniform(b.aspect_ratio_range[0], b.aspect_ratio_range[1])
-                        b.height = math.sqrt(b.target_area / new_aspect)
-                        b.width = b.target_area / b.height
+                # 雙時間尺度：低溫時定時更新 Soft Block 面積與繞線 (Macro step)
+                if T <= 2000.0 and temp_step % 5 == 0:
+                    for name, b in self.blocks.items():
+                        b.width, b.height = best_sizes[name]
+                        b.x = best_x[name]
+                        b.y = best_y[name]
                         
-                # 序列對計算與 HPWL 線長估算
-                cost, x_c, y_c = self.eval_sequence_pair(new_pos, new_neg, sa_padding)
-                
-                hpwl = 0.0
-                for conn in self.connections:
-                    src_name = conn.src_block
-                    dst_name = conn.dst_block
-                    cx1 = x_c[src_name] + self.blocks[src_name].width / 2.0
-                    cy1 = y_c[src_name] + self.blocks[src_name].height / 2.0
-                    cx2 = x_c[dst_name] + self.blocks[dst_name].width / 2.0
-                    cy2 = y_c[dst_name] + self.blocks[dst_name].height / 2.0
-                    hpwl += (abs(cx1 - cx2) + abs(cy1 - cy2)) * conn.net_count
+                    self.channels = []
+                    self.routing_paths = []
+                    self.graph = RoutingGraph()
+                    for b in self.blocks.values():
+                        b.ft_nets_count = 0
+                        
+                    self.extract_channels()
+                    self.route_a_star()
                     
-                total_cost = cost + self.alpha * hpwl
-                delta = total_cost - best_cost
+                    # 漸進式放大 Soft Block (20%, 40%, 80%, 100%)
+                    scale = min(1.0, 0.2 + 0.2 * update_count)
+                    update_count += 1
+                    
+                    for b in self.blocks.values():
+                        if b.type == 'SOFT':
+                            nets = b.ft_nets_count
+                            expanded_area = self.get_expanded_area(b, nets)
+                            b.target_area = b.base_area + scale * (expanded_area - b.base_area)
+                            
+                            aspect_ratio = b.width / b.height if b.height > 0 else 1.0
+                            b.height = math.sqrt(b.target_area / aspect_ratio)
+                            b.width = b.target_area / b.height
+                            
+                    best_sizes = {name: (b.width, b.height) for name, b in self.blocks.items()}
                 
-                if delta < 0 or random.random() < math.exp(-delta / T):
-                    pos_seq, neg_seq = new_pos, new_neg
-                    if total_cost < best_cost:
-                        best_cost = total_cost
-                        best_x, best_y = x_c, y_c
-                        best_pos, best_neg = pos_seq[:], neg_seq[:]
-                        best_sizes = {name: (b.width, b.height) for name, b in self.blocks.items()}
-                else:
-                    if undo_b:
-                        undo_b.width, undo_b.height = undo_w, undo_h
+                # 微觀尺度：快速位置形狀擾動 (Micro step)
+                for _ in range(iter_per_T):
+                    new_pos, new_neg = pos_seq[:], neg_seq[:]
+                    
+                    # 低溫擾動比例調整 (降低序列交換，提高旋轉與長寬比微調的機率)
+                    if T <= 2000.0:
+                        r = random.random()
+                        if r < 0.20:
+                            op = random.choice([1, 2, 3])
+                        elif r < 0.60:
+                            op = 4
+                        else:
+                            op = 5
+                    else:
+                        op = random.choice([1, 2, 3, 4, 5])
+                    
+                    undo_b = None
+                    undo_w, undo_h = 0.0, 0.0
+                    
+                    if op == 1:
+                        i, j = random.sample(range(len(names)), 2)
+                        new_pos[i], new_pos[j] = new_pos[j], new_pos[i]
+                    elif op == 2:
+                        i, j = random.sample(range(len(names)), 2)
+                        new_neg[i], new_neg[j] = new_neg[j], new_neg[i]
+                    elif op == 3:
+                        i, j = random.sample(range(len(names)), 2)
+                        new_pos[i], new_pos[j] = new_pos[j], new_pos[i]
+                        new_neg[i], new_neg[j] = new_neg[j], new_neg[i]
+                    elif op == 4:
+                        b_name = random.choice(names)
+                        b = self.blocks[b_name]
+                        if b.type in ['MACRO', 'SOFT']:
+                            undo_b = b
+                            undo_w, undo_h = b.width, b.height
+                            b.width, b.height = b.height, b.width
+                    elif op == 5:
+                        b_name = random.choice(names)
+                        b = self.blocks[b_name]
+                        if b.type == 'SOFT':
+                            undo_b = b
+                            undo_w, undo_h = b.width, b.height
+                            new_aspect = random.uniform(b.aspect_ratio_range[0], b.aspect_ratio_range[1])
+                            b.height = math.sqrt(b.target_area / new_aspect)
+                            b.width = b.target_area / b.height
+                            
+                    # 序列對計算與 HPWL 線長估算
+                    cost, x_c, y_c = self.eval_sequence_pair(new_pos, new_neg, sa_padding)
+                    
+                    hpwl = 0.0
+                    for conn in self.connections:
+                        src_name = conn.src_block
+                        dst_name = conn.dst_block
+                        cx1 = x_c[src_name] + self.blocks[src_name].width / 2.0
+                        cy1 = y_c[src_name] + self.blocks[src_name].height / 2.0
+                        cx2 = x_c[dst_name] + self.blocks[dst_name].width / 2.0
+                        cy2 = y_c[dst_name] + self.blocks[dst_name].height / 2.0
+                        hpwl += (abs(cx1 - cx2) + abs(cy1 - cy2)) * conn.net_count
                         
-            T *= cooling_rate
+                    total_cost = cost + self.alpha * hpwl
+                    delta = total_cost - best_cost
+                    
+                    if delta < 0 or random.random() < math.exp(-delta / T):
+                        pos_seq, neg_seq = new_pos, new_neg
+                        if total_cost < best_cost:
+                            best_cost = total_cost
+                            best_x, best_y = x_c, y_c
+                            best_pos, best_neg = pos_seq[:], neg_seq[:]
+                            best_sizes = {name: (b.width, b.height) for name, b in self.blocks.items()}
+                    else:
+                        if undo_b:
+                            undo_b.width, undo_b.height = undo_w, undo_h
+                            
+                T *= cooling_rate
+            
+            # 檢查結果是否合法，若合法則提前結束加熱重試
+            max_x = max([best_x[name] + best_sizes[name][0] for name in names])
+            max_y = max([best_y[name] + best_sizes[name][1] for name in names])
+            is_valid = (max_x <= self.outline_width + 0.01 and max_y <= self.outline_height + 0.01)
+            for name, b in self.blocks.items():
+                if b.type == 'EDGE' and b.fixed_location:
+                    tokens = [t.strip() for t in b.fixed_location.split(',')]
+                    must_touch_L = all('L' in t for t in tokens)
+                    must_touch_B = all('B' in t for t in tokens)
+                    must_touch_R = all('R' in t for t in tokens)
+                    must_touch_T = all('T' in t for t in tokens)
+                    if must_touch_L and abs(best_x[name]) > 0.01: is_valid = False
+                    if must_touch_B and abs(best_y[name]) > 0.01: is_valid = False
+                    if must_touch_R and abs(best_x[name] - (max_x - best_sizes[name][0])) > 0.01: is_valid = False
+                    if must_touch_T and abs(best_y[name] - (max_y - best_sizes[name][1])) > 0.01: is_valid = False
+            
+            if is_valid:
+                break
+            else:
+                # 稍微打亂以利重新加熱搜尋
+                random.shuffle(pos_seq)
+                random.shuffle(neg_seq)
             
         # 後處理：壓縮與邊緣貼齊 (EDGE-snap)
         for name, b in self.blocks.items():

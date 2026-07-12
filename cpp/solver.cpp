@@ -765,7 +765,6 @@ void Solver::run_optimization(int time_limit_sec) {
             std::vector<int> pos_seq = init_pos;
             std::vector<int> neg_seq = init_neg;
             
-            double T = 10000.0;
             double best_cost = 1e30;
             std::vector<int> best_pos = pos_seq;
             std::vector<int> best_neg = neg_seq;
@@ -776,142 +775,183 @@ void Solver::run_optimization(int time_limit_sec) {
             
             std::vector<double> best_x(num_blocks, 0.0), best_y(num_blocks, 0.0);
             
-            double cooling_rate = 0.96;
-            int iter_per_T = 1500;
-            int temp_step = 0;
-            int update_count = 0;
-            
-            std::vector<double> x_c(num_blocks), y_c(num_blocks);
-            
-            while (T > 1.0) {
-                temp_step++;
-                double sa_padding = (T <= 2000.0) ? 12.0 * (T / 2000.0) : 12.0;
+            int max_restarts = 3;
+            for (int attempt = 0; attempt < max_restarts; ++attempt) {
+                double T = 10000.0;
+                double cooling_rate = 0.96;
+                int iter_per_T = 1500;
+                int temp_step = 0;
+                int update_count = 0;
                 
-                // Dual-Time-Scale macro step: periodically route and expand soft blocks
-                if (T <= 2000.0 && temp_step % 5 == 0) {
-                    // Restore best coordinates
-                    for (int i = 0; i < num_blocks; ++i) {
-                        auto& b_local = local_solver.blocks_by_id[i];
-                        b_local.width = best_sizes[i].first;
-                        b_local.height = best_sizes[i].second;
-                        b_local.x = best_x[i];
-                        b_local.y = best_y[i];
+                std::vector<double> x_c(num_blocks), y_c(num_blocks);
+                
+                while (T > 1.0) {
+                    temp_step++;
+                    double sa_padding = (T <= 2000.0) ? 12.0 * (T / 2000.0) : 12.0;
+                    
+                    // Dual-Time-Scale macro step: periodically route and expand soft blocks
+                    if (T <= 2000.0 && temp_step % 5 == 0) {
+                        // Restore best coordinates
+                        for (int i = 0; i < num_blocks; ++i) {
+                            auto& b_local = local_solver.blocks_by_id[i];
+                            b_local.width = best_sizes[i].first;
+                            b_local.height = best_sizes[i].second;
+                            b_local.x = best_x[i];
+                            b_local.y = best_y[i];
+                            
+                            // Sync to blocks map
+                            auto& b_map = local_solver.blocks[b_local.name];
+                            b_map.width = b_local.width;
+                            b_map.height = b_local.height;
+                            b_map.x = b_local.x;
+                            b_map.y = b_local.y;
+                        }
                         
-                        // Sync to blocks map
-                        auto& b_map = local_solver.blocks[b_local.name];
-                        b_map.width = b_local.width;
-                        b_map.height = b_local.height;
-                        b_map.x = b_local.x;
-                        b_map.y = b_local.y;
-                    }
-                    
-                    local_solver.extract_channels();
-                    local_solver.astar_route();
-                    
-                    double scale = std::min(1.0, 0.2 + 0.2 * update_count);
-                    update_count++;
-                    
-                    for (int i = 0; i < num_blocks; ++i) {
-                        auto& b_local = local_solver.blocks_by_id[i];
-                        b_local.ft_nets = local_solver.blocks[b_local.name].ft_nets;
-                        if (b_local.type == "SOFT") {
-                            double expanded = local_solver.get_expanded_area(b_local, b_local.ft_nets);
-                            b_local.base_area = b_local.base_area + scale * (expanded - b_local.base_area);
-                            double aspect = b_local.width / b_local.height;
-                            b_local.height = std::sqrt(b_local.base_area / aspect);
-                            b_local.width = b_local.base_area / b_local.height;
-                        }
-                    }
-                    for (int i = 0; i < num_blocks; ++i) {
-                        best_sizes[i] = {local_solver.blocks_by_id[i].width, local_solver.blocks_by_id[i].height};
-                    }
-                }
-                
-                // Micro step
-                for (int step = 0; step < iter_per_T; ++step) {
-                    std::vector<int> new_pos = pos_seq;
-                    std::vector<int> new_neg = neg_seq;
-                    int op = dist_op(rng);
-                    
-                    int undo_id = -1;
-                    double undo_w = 0.0, undo_h = 0.0;
-                    
-                    if (op == 1) {
-                        int i = dist_idx(rng);
-                        int j = dist_idx(rng);
-                        std::swap(new_pos[i], new_pos[j]);
-                    }
-                    else if (op == 2) {
-                        int i = dist_idx(rng);
-                        int j = dist_idx(rng);
-                        std::swap(new_neg[i], new_neg[j]);
-                    }
-                    else if (op == 3) {
-                        int i = dist_idx(rng);
-                        int j = dist_idx(rng);
-                        std::swap(new_pos[i], new_pos[j]);
-                        std::swap(new_neg[i], new_neg[j]);
-                    }
-                    else if (op == 4) {
-                        int b_id = dist_idx(rng);
-                        auto& b = local_solver.blocks_by_id[b_id];
-                        if (b.type == "MACRO" || b.type == "SOFT") {
-                            undo_id = b_id;
-                            undo_w = b.width;
-                            undo_h = b.height;
-                            std::swap(b.width, b.height);
-                        }
-                    }
-                    else if (op == 5) {
-                        int b_id = dist_idx(rng);
-                        auto& b = local_solver.blocks_by_id[b_id];
-                        if (b.type == "SOFT") {
-                            undo_id = b_id;
-                            undo_w = b.width;
-                            undo_h = b.height;
-                            std::uniform_real_distribution<double> dist_aspect(b.min_aspect_ratio, b.max_aspect_ratio);
-                            double aspect = dist_aspect(rng);
-                            b.height = std::sqrt(b.base_area / aspect);
-                            b.width = b.base_area / b.height;
-                        }
-                    }
-                    
-                    double sp_area_cost = local_solver.eval_sequence_pair(new_pos, new_neg, sa_padding, x_c, y_c);
-                    
-                    // HPWL Estimation
-                    double hpwl = 0.0;
-                    for (auto& conn : local_solver.connections) {
-                        double cx1 = x_c[conn.src_id] + local_solver.blocks_by_id[conn.src_id].width / 2.0;
-                        double cy1 = y_c[conn.src_id] + local_solver.blocks_by_id[conn.src_id].height / 2.0;
-                        double cx2 = x_c[conn.dst_id] + local_solver.blocks_by_id[conn.dst_id].width / 2.0;
-                        double cy2 = y_c[conn.dst_id] + local_solver.blocks_by_id[conn.dst_id].height / 2.0;
-                        hpwl += (std::abs(cx1 - cx2) + std::abs(cy1 - cy2)) * conn.net_count;
-                    }
-                    
-                    double total_cost = sp_area_cost + local_solver.alpha * hpwl;
-                    double delta = total_cost - best_cost;
-                    
-                    if (delta < 0.0 || dist_u(rng) < std::exp(-delta / T)) {
-                        pos_seq = new_pos;
-                        neg_seq = new_neg;
-                        if (total_cost < best_cost) {
-                            best_cost = total_cost;
-                            best_pos = pos_seq;
-                            best_neg = neg_seq;
-                            best_x = x_c;
-                            best_y = y_c;
-                            for (int i = 0; i < num_blocks; ++i) {
-                                best_sizes[i] = {local_solver.blocks_by_id[i].width, local_solver.blocks_by_id[i].height};
+                        local_solver.extract_channels();
+                        local_solver.astar_route();
+                        
+                        double scale = std::min(1.0, 0.2 + 0.2 * update_count);
+                        update_count++;
+                        
+                        for (int i = 0; i < num_blocks; ++i) {
+                            auto& b_local = local_solver.blocks_by_id[i];
+                            b_local.ft_nets = local_solver.blocks[b_local.name].ft_nets;
+                            if (b_local.type == "SOFT") {
+                                double expanded = local_solver.get_expanded_area(b_local, b_local.ft_nets);
+                                b_local.base_area = b_local.base_area + scale * (expanded - b_local.base_area);
+                                double aspect = b_local.width / b_local.height;
+                                b_local.height = std::sqrt(b_local.base_area / aspect);
+                                b_local.width = b_local.base_area / b_local.height;
                             }
                         }
-                    } else {
-                        if (undo_id != -1) {
-                            local_solver.blocks_by_id[undo_id].width = undo_w;
-                            local_solver.blocks_by_id[undo_id].height = undo_h;
+                        for (int i = 0; i < num_blocks; ++i) {
+                            best_sizes[i] = {local_solver.blocks_by_id[i].width, local_solver.blocks_by_id[i].height};
                         }
                     }
+                    
+                    // Micro step
+                    for (int step = 0; step < iter_per_T; ++step) {
+                        std::vector<int> new_pos = pos_seq;
+                        std::vector<int> new_neg = neg_seq;
+                        
+                        int op;
+                        if (T <= 2000.0) {
+                            double r = dist_u(rng);
+                            if (r < 0.20) {
+                                std::uniform_int_distribution<int> dist_swap(1, 3);
+                                op = dist_swap(rng);
+                            } else if (r < 0.60) {
+                                op = 4;
+                            } else {
+                                op = 5;
+                            }
+                        } else {
+                            op = dist_op(rng);
+                        }
+                        
+                        int undo_id = -1;
+                        double undo_w = 0.0, undo_h = 0.0;
+                        
+                        if (op == 1) {
+                            int i = dist_idx(rng);
+                            int j = dist_idx(rng);
+                            std::swap(new_pos[i], new_pos[j]);
+                        }
+                        else if (op == 2) {
+                            int i = dist_idx(rng);
+                            int j = dist_idx(rng);
+                            std::swap(new_neg[i], new_neg[j]);
+                        }
+                        else if (op == 3) {
+                            int i = dist_idx(rng);
+                            int j = dist_idx(rng);
+                            std::swap(new_pos[i], new_pos[j]);
+                            std::swap(new_neg[i], new_neg[j]);
+                        }
+                        else if (op == 4) {
+                            int b_id = dist_idx(rng);
+                            auto& b = local_solver.blocks_by_id[b_id];
+                            if (b.type == "MACRO" || b.type == "SOFT") {
+                                undo_id = b_id;
+                                undo_w = b.width;
+                                undo_h = b.height;
+                                std::swap(b.width, b.height);
+                            }
+                        }
+                        else if (op == 5) {
+                            int b_id = dist_idx(rng);
+                            auto& b = local_solver.blocks_by_id[b_id];
+                            if (b.type == "SOFT") {
+                                undo_id = b_id;
+                                undo_w = b.width;
+                                undo_h = b.height;
+                                std::uniform_real_distribution<double> dist_aspect(b.min_aspect_ratio, b.max_aspect_ratio);
+                                double aspect = dist_aspect(rng);
+                                b.height = std::sqrt(b.base_area / aspect);
+                                b.width = b.base_area / b.height;
+                            }
+                        }
+                        
+                        double sp_area_cost = local_solver.eval_sequence_pair(new_pos, new_neg, sa_padding, x_c, y_c);
+                        
+                        // HPWL Estimation
+                        double hpwl = 0.0;
+                        for (auto& conn : local_solver.connections) {
+                            double cx1 = x_c[conn.src_id] + local_solver.blocks_by_id[conn.src_id].width / 2.0;
+                            double cy1 = y_c[conn.src_id] + local_solver.blocks_by_id[conn.src_id].height / 2.0;
+                            double cx2 = x_c[conn.dst_id] + local_solver.blocks_by_id[conn.dst_id].width / 2.0;
+                            double cy2 = y_c[conn.dst_id] + local_solver.blocks_by_id[conn.dst_id].height / 2.0;
+                            hpwl += (std::abs(cx1 - cx2) + std::abs(cy1 - cy2)) * conn.net_count;
+                        }
+                        
+                        double total_cost = sp_area_cost + local_solver.alpha * hpwl;
+                        double delta = total_cost - best_cost;
+                        
+                        if (delta < 0.0 || dist_u(rng) < std::exp(-delta / T)) {
+                            pos_seq = new_pos;
+                            neg_seq = new_neg;
+                            if (total_cost < best_cost) {
+                                best_cost = total_cost;
+                                best_pos = pos_seq;
+                                best_neg = neg_seq;
+                                best_x = x_c;
+                                best_y = y_c;
+                                for (int i = 0; i < num_blocks; ++i) {
+                                    best_sizes[i] = {local_solver.blocks_by_id[i].width, local_solver.blocks_by_id[i].height};
+                                }
+                            }
+                        } else {
+                            if (undo_id != -1) {
+                                local_solver.blocks_by_id[undo_id].width = undo_w;
+                                local_solver.blocks_by_id[undo_id].height = undo_h;
+                            }
+                        }
+                    }
+                    T *= cooling_rate;
                 }
-                T *= cooling_rate;
+                
+                // Validate if final layout satisfies outline
+                double max_x = 0.0, max_y = 0.0;
+                for (int i = 0; i < num_blocks; ++i) {
+                    max_x = std::max(max_x, best_x[i] + best_sizes[i].first);
+                    max_y = std::max(max_y, best_y[i] + best_sizes[i].second);
+                }
+                bool is_valid = (max_x <= local_solver.outline_width + 0.01 && max_y <= local_solver.outline_height + 0.01);
+                for (int i = 0; i < num_blocks; ++i) {
+                    auto& b = local_solver.blocks_by_id[i];
+                    if (b.type == "EDGE") {
+                        if (b.must_touch_L && std::abs(best_x[i]) > 0.01) is_valid = false;
+                        if (b.must_touch_B && std::abs(best_y[i]) > 0.01) is_valid = false;
+                        if (b.must_touch_R && std::abs(best_x[i] - (max_x - best_sizes[i].first)) > 0.01) is_valid = false;
+                        if (b.must_touch_T && std::abs(best_y[i] - (max_y - best_sizes[i].second)) > 0.01) is_valid = false;
+                    }
+                }
+                if (is_valid) {
+                    break;
+                } else {
+                    std::shuffle(pos_seq.begin(), pos_seq.end(), rng);
+                    std::shuffle(neg_seq.begin(), neg_seq.end(), rng);
+                }
             }
             
             std::lock_guard<std::mutex> lock(result_mutex);
