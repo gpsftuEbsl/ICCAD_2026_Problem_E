@@ -5,3 +5,14 @@ __pycache__/
 venv/
 output/
 E_testcase_20260618/
+output/
+results/
+*.zip
+cade0039_AlphaSubmission/
+cpp/*.exe
+*.pdf
+E_testcase_*/
+developer_notes.md
+run_cpp_all.py
+spec/*.md
+spec/*.txt
