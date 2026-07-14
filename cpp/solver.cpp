@@ -490,22 +490,47 @@ void Solver::build_routing_graph() {
       double y_overlap =
           std::max(0.0, std::min(n1.y2, n2.y2) - std::max(n1.y1, n2.y1));
 
+      double cx1 = (n1.x1 + n1.x2) / 2.0;
+      double cy1 = (n1.y1 + n1.y2) / 2.0;
+      double cx2 = (n2.x1 + n2.x2) / 2.0;
+      double cy2 = (n2.y1 + n2.y2) / 2.0;
+
       if (x_overlap > 0.01) {
+        double overlap_x_lo = std::max(n1.x1, n2.x1);
+        double overlap_x_hi = std::min(n1.x2, n2.x2);
+        double mid_x = (overlap_x_lo + overlap_x_hi) / 2.0;
+
         if (std::abs(n1.y2 - n2.y1) < 0.01) {
-          graph_edges[n1.name].push_back(Edge(n2.name, 2, 0.0));
-          graph_edges[n2.name].push_back(Edge(n1.name, 4, 0.0));
+          double boundary_y = n1.y2;
+          double len = (std::abs(cx1 - mid_x) + std::abs(cy1 - boundary_y)) +
+                       (std::abs(cx2 - mid_x) + std::abs(cy2 - boundary_y));
+          graph_edges[n1.name].push_back(Edge(n2.name, 2, len));
+          graph_edges[n2.name].push_back(Edge(n1.name, 4, len));
         } else if (std::abs(n1.y1 - n2.y2) < 0.01) {
-          graph_edges[n1.name].push_back(Edge(n2.name, 4, 0.0));
-          graph_edges[n2.name].push_back(Edge(n1.name, 2, 0.0));
+          double boundary_y = n1.y1;
+          double len = (std::abs(cx1 - mid_x) + std::abs(cy1 - boundary_y)) +
+                       (std::abs(cx2 - mid_x) + std::abs(cy2 - boundary_y));
+          graph_edges[n1.name].push_back(Edge(n2.name, 4, len));
+          graph_edges[n2.name].push_back(Edge(n1.name, 2, len));
         }
       }
       if (y_overlap > 0.01) {
+        double overlap_y_lo = std::max(n1.y1, n2.y1);
+        double overlap_y_hi = std::min(n1.y2, n2.y2);
+        double mid_y = (overlap_y_lo + overlap_y_hi) / 2.0;
+
         if (std::abs(n1.x2 - n2.x1) < 0.01) {
-          graph_edges[n1.name].push_back(Edge(n2.name, 3, 0.0));
-          graph_edges[n2.name].push_back(Edge(n1.name, 1, 0.0));
+          double boundary_x = n1.x2;
+          double len = (std::abs(cx1 - boundary_x) + std::abs(cy1 - mid_y)) +
+                       (std::abs(cx2 - boundary_x) + std::abs(cy2 - mid_y));
+          graph_edges[n1.name].push_back(Edge(n2.name, 3, len));
+          graph_edges[n2.name].push_back(Edge(n1.name, 1, len));
         } else if (std::abs(n1.x1 - n2.x2) < 0.01) {
-          graph_edges[n1.name].push_back(Edge(n2.name, 1, 0.0));
-          graph_edges[n2.name].push_back(Edge(n1.name, 3, 0.0));
+          double boundary_x = n1.x1;
+          double len = (std::abs(cx1 - boundary_x) + std::abs(cy1 - mid_y)) +
+                       (std::abs(cx2 - boundary_x) + std::abs(cy2 - mid_y));
+          graph_edges[n1.name].push_back(Edge(n2.name, 1, len));
+          graph_edges[n2.name].push_back(Edge(n1.name, 3, len));
         }
       }
     }
@@ -570,13 +595,7 @@ bool Solver::astar_route() {
         double step_cost = 0.0;
 
         if (edge.to == dst) {
-          auto &curr_node = graph_nodes[elem.curr];
-          auto &dst_node = graph_nodes[dst];
-          double cx1 = (curr_node.x1 + curr_node.x2) / 2.0;
-          double cy1 = (curr_node.y1 + curr_node.y2) / 2.0;
-          double cx2 = (dst_node.x1 + dst_node.x2) / 2.0;
-          double cy2 = (dst_node.y1 + dst_node.y2) / 2.0;
-          step_cost = std::abs(cx1 - cx2) + std::abs(cy1 - cy2);
+          step_cost = edge.length;
         } else if (n_obj.is_block) {
           auto &b = blocks[edge.to];
           if (b.type == "MACRO" || b.type == "EDGE")
@@ -587,12 +606,7 @@ bool Solver::astar_route() {
             area_penalty = get_ft_penalty_area(b, nets);
           }
 
-          auto &curr_node = graph_nodes[elem.curr];
-          double cx1 = (curr_node.x1 + curr_node.x2) / 2.0;
-          double cy1 = (curr_node.y1 + curr_node.y2) / 2.0;
-          double cx2 = (n_obj.x1 + n_obj.x2) / 2.0;
-          double cy2 = (n_obj.y1 + n_obj.y2) / 2.0;
-          step_cost = area_penalty + std::abs(cx1 - cx2) + std::abs(cy1 - cy2);
+          step_cost = area_penalty + edge.length;
         } else {
           Channel *ch_ptr = nullptr;
           for (auto &ch : channels) {
@@ -615,16 +629,7 @@ bool Solver::astar_route() {
                 extra_um * ((dir_char == 'V') ? ch_ptr->height : ch_ptr->width);
           }
 
-          auto &curr_node = graph_nodes[elem.curr];
-          double cx1 = (curr_node.x1 + curr_node.x2) / 2.0;
-          double cy1 = (curr_node.y1 + cy1) /
-                       2.0; // wait, cy1 or curr_node.y1+curr_node.y2?
-          double cx2 = (n_obj.x1 + n_obj.x2) / 2.0;
-          double cy2 = (n_obj.y1 + n_obj.y2) / 2.0;
-          // Fix: cy1 = (curr_node.y1 + curr_node.y2)/2.0;
-          cy1 = (curr_node.y1 + curr_node.y2) / 2.0;
-          step_cost =
-              routing_penalty + std::abs(cx1 - cx2) + std::abs(cy1 - cy2);
+          step_cost = routing_penalty + edge.length;
         }
 
         auto &dst_node = graph_nodes[dst];
@@ -739,7 +744,6 @@ void Solver::write_output(const std::string &filepath) {
 
 #include <mutex>
 #include <thread>
-
 
 struct SAResult {
   double cost;
