@@ -2,14 +2,15 @@ If the wrapper script `EarlyFloorplanning_with_GlobalRoute` encounters any unexp
 
 python3 solver.py <input.csv> <output.cfg>
 
-
 ================================================================================
 歷史優化版本對比紀錄 (Floorplanning Optimization Run History)
 ================================================================================
 
 --------------------------------------------------------------------------------
+
 [2026-07-14] Q41 繞線公式修正版對比 (Midpoint Routing Fix，使用新測資 E_testcase_20260712)
 --------------------------------------------------------------------------------
+
 本版本修正了繞線長度計算公式：根據官方 Q&A Q41，路徑從一個 channel 進入相鄰 channel
 時，**必須經過重疊邊界的中點 (midpoint of overlapping boundary)**，以確保所有參賽者
 計算方式一致。修改點在 build_routing_graph() 中，edge length 改為：
@@ -26,15 +27,18 @@ python3 solver.py <input.csv> <output.cfg>
 | case4 | 33328981.11 | 33328981.11 | 0.00% | Pass | 2.79s |
 
 分析：
+
 1. **公式修正不影響合法性**：5 個 case 全數 Pass，無重疊或格式錯誤。
 2. **case0 面積微增 (+9.73%)**：繞線公式改正後 wire length 實際變長，SA cost function
    因此選擇了不同的 placement trade-off，導致面積略增。
 3. **case1~4 收斂到相同解**：SA 隨機性在這些 case 下剛好收斂至與舊版相同的佈局。
-4. **新測資**：E_testcase_20260712 取代舊版 E_testcase_20260618，測資內容已由官方更新。
+4. **新測資**：E_testcase_20260712 取代舊版 E_testcase_20260618，測資內容已由官方更新(因為僅更新部分測資，所以跑出來的結果相似)。
 
 --------------------------------------------------------------------------------
+
 [2026-07-12] 優化重啟修正版對比 (Opt-SA Restart Fix vs Baseline & Old Opt-SA)
 --------------------------------------------------------------------------------
+
 本版本 (Opt-SA 修正版) 解決了重啟退火時 Soft Block 尺寸膨脹造成的重疊 Bug，
 以下為「原始穩定版 (opt-solver)」、「舊版優化 (opt-sa 有重疊 Bug)」、與「現有修正版 (opt-sa 修正版)」的對比：
 
@@ -47,14 +51,16 @@ python3 solver.py <input.csv> <output.cfg>
 | case4 | 33534413.02 | 33106951.98 | 33328981.11 | Pass | -0.61% | 2.94s |
 
 分析與改進說明：
+
 1. **Bug 成功修復**：修正後的 opt-sa 在 case2 和 case3 不再發生重疊（Status 全數變為 Pass）。
 2. **面積優化**：相較於最原始的穩定版（opt-solver），修正版 in case0 (-9.94%)、case2 (-2.66%)、case3 (-3.63%)、以及 case4 (-0.61%) 均取得了更優（更小）的晶片面積。僅 case1 面積稍有增加。
 3. **安全防墜效果**：當退火遇到不合法解時，程式會重置 Soft Block 的大小並重新並行退火，保證了 100% 合法性的同時，也徹底收割了模擬退火大測資的優化成果。
 
-
 --------------------------------------------------------------------------------
+
 [歷史紀錄 1] 晶片佈局優化版本對比數據表 (Floorplanning Optimization Comparison)
 --------------------------------------------------------------------------------
+
 以下為早期「貼邊優化重構前（Previous）」與「導入動態邊界貼齊與邊界微調修正後（Current）」的數據對比：
 
 | Case | Previous Width | Previous Height | Previous Area | Previous Status | Current Width | Current Height | Current Area | Current Status | Area Change |
@@ -66,5 +72,6 @@ python3 solver.py <input.csv> <output.cfg>
 | case4 | 5482.00 | 6892.00 | 37781944.00 | Fail | 5466.18 | 6134.89 | 33534413.02 | Pass | -11.24% |
 
 說明：
+
 1. Previous 版本在 case3 與 case4 因為軟區塊後處理放大而超出了晶片的最大邊界約束，導致檢驗失敗（Fail）。
 2. Current 版本導入了 Greedy Aspect Ratio Wiggler（貪婪長寬比調整），完全修正了邊界溢出的問題（全部通過 Pass），並且透過動態貼邊（Dynamic Edge Snapping），使晶片總面積大幅縮小，Case 0 最高減少了 35.32% 的面積浪費！
