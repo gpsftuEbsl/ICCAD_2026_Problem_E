@@ -153,6 +153,11 @@ def get_guiding_point(n1, edge1, n2, edge2, blocks, channels):
     x_start, y_start, x_end, y_end = seg
     return (x_start + x_end)/2, (y_start + y_end)/2
 
+def get_node_center(name, blocks_dict, channels_dict):
+    obj = blocks_dict.get(name) or channels_dict.get(name)
+    if not obj: return None
+    return (obj['x'] + obj['w'] / 2, obj['y'] + obj['h'] / 2)
+
 
 def draw_layout(outline_w, outline_h, blocks_dict, channels_dict, paths, overlaps, save_path=None, max_w=None, max_h=None):
     fig, ax = plt.subplots(figsize=(16, 12))
@@ -218,50 +223,30 @@ def draw_layout(outline_w, outline_h, blocks_dict, channels_dict, paths, overlap
         guiding_points = []
         m = len(segs) // 2
         if m >= 1:
-            boundary_segs = []
+            # 正確路徑：center_src → midpoint_0 → center_node1 → midpoint_1 → ... → center_dst
+            # 對應公式 len = (center_A → boundary_midpoint) + (center_B → boundary_midpoint)
+
+            # 起點 center
+            src_center = get_node_center(segs[0][0], blocks_dict, channels_dict)
+            if src_center:
+                guiding_points.append(list(src_center))
+
             for j in range(m):
                 n1, e1 = segs[2*j]
                 n2, e2 = segs[2*j + 1]
-                seg = get_boundary_segment(n1, e1, n2, e2, blocks_dict, channels_dict)
-                boundary_segs.append(seg)
-            
-            # Start point is first boundary's midpoint
-            first_seg = boundary_segs[0]
-            if first_seg is not None:
-                x_start, y_start, x_end, y_end = first_seg
-                curr_x = (x_start + x_end) / 2
-                curr_y = (y_start + y_end) / 2
-                guiding_points.append([curr_x, curr_y])
-                
-                # Route sequentially using 'Coordinate Inheritance'
-                for j in range(1, m):
-                    seg = boundary_segs[j]
-                    if seg is None:
-                        continue
-                    xs, ys, xe, ye = seg
-                    
-                    is_vertical = abs(xs - xe) < abs(ys - ye)
-                    if is_vertical:
-                        # Vertical boundary: X is fixed, Y ranges from min(ys, ye) to max(ys, ye)
-                        x_boundary = (xs + xe) / 2
-                        y_min, y_max = min(ys, ye), max(ys, ye)
-                        if y_min <= curr_y <= y_max:
-                            next_y = curr_y
-                        else:
-                            next_y = max(y_min, min(y_max, curr_y))
-                        next_x = x_boundary
-                    else:
-                        # Horizontal boundary: Y is fixed, X ranges from min(xs, xe) to max(xs, xe)
-                        y_boundary = (ys + ye) / 2
-                        x_min, x_max = min(xs, xe), max(xs, xe)
-                        if x_min <= curr_x <= x_max:
-                            next_x = curr_x
-                        else:
-                            next_x = max(x_min, min(x_max, curr_x))
-                        next_y = y_boundary
-                    
-                    curr_x, curr_y = next_x, next_y
-                    guiding_points.append([curr_x, curr_y])
+                # 邊界中點
+                gp = get_guiding_point(n1, e1, n2, e2, blocks_dict, channels_dict)
+                guiding_points.append(list(gp))
+                # 中間 node 的中心（不是最後一個 boundary）
+                if j < m - 1:
+                    mid_center = get_node_center(n2, blocks_dict, channels_dict)
+                    if mid_center:
+                        guiding_points.append(list(mid_center))
+
+            # 終點 center
+            dst_center = get_node_center(segs[-1][0], blocks_dict, channels_dict)
+            if dst_center:
+                guiding_points.append(list(dst_center))
             
         # Draw Manhattan lines between guiding points
         for i in range(len(guiding_points)-1):
@@ -373,7 +358,7 @@ def main():
         if base_name.endswith(suffix):
             base_name = base_name[:-len(suffix)]
     csv_name = base_name + ".csv"
-    csv_dir = r"c:\Users\Terry\source\repos\ICCAD_E\E_testcase_20260618\testcase - upload - 20260618"
+    csv_dir = r"c:\Users\Terry\source\repos\ICCAD_E\E_testcase_20260712\testcase - upload - 20260712"
     csv_path = os.path.join(csv_dir, csv_name)
     
     parse_types_from_csv(csv_path, blocks)
