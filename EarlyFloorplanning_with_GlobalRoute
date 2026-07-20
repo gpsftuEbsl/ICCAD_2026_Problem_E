@@ -17,5 +17,12 @@ fi
 # 例如 "testcase00.csv" 會變成 "testcase00.cfg"
 OUTPUT="${INPUT%.*}.cfg"
 
-# 呼叫你的 Python 程式，將 input 和 output 分別作為第一個和第二個參數傳入
-python3 "$SCRIPT_DIR/solver.py" "$INPUT" "$OUTPUT"
+# 編譯 C++ 引擎 (進入 cpp 資料夾執行 make) 
+# 用  make -C  可以在不改變當前工作目錄的前提下進行編譯，這樣一來輸入與輸出檔的相對路徑就不會出錯
+echo "Compiling C++ solver..."
+make -C "$SCRIPT_DIR/cpp" clean
+make -C "$SCRIPT_DIR/cpp"
+
+# 呼叫編譯好的 C++ 執行檔，將 input 和 output 分別作為參數傳入
+echo "Running C++ solver..."
+"$SCRIPT_DIR/cpp/solver" "$INPUT" "$OUTPUT"
